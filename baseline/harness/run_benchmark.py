@@ -114,7 +114,8 @@ def request_one(sample, args, output, phase="steady", attempt=0, audit=None):
     record = {k: None for k in (*TOKEN_FIELDS, *PADDING_FIELDS)}
     record.update({stage + "_time_ms": None for stage in STAGES})
     record.update({k: sample.get(k) for k in ("document_id", "document_type", "has_table", "has_formula", "difficulty", "relative_path",
-                  "request_unit", "page_sample_id", "region_index", "task_type", "bbox_2d", "regions_per_page", "prompt")})
+                  "request_unit", "page_sample_id", "region_index", "task_type", "bbox_2d", "regions_per_page", "prompt",
+                  "max_pixels")})
     record.update(sample_id=sample["sample_id"], dataset=sample.get("dataset"), phase=phase,
                   attempt=attempt, image_path=sample["images"][0], num_images=1,
                   num_pages=None if sample.get("request_unit") == "region" else 1,
@@ -132,8 +133,8 @@ def request_one(sample, args, output, phase="steady", attempt=0, audit=None):
         record["processor_audit_time_ms"] = record.pop("processor_time_ms", None)
         record["processor_time_ms"] = None
     try:
-        image, image_metrics = (prepare_image(sample["images"][0], bbox_2d=sample["bbox_2d"])
-                                if "bbox_2d" in sample else prepare_image(sample["images"][0]))
+        image, image_metrics = prepare_image(sample["images"][0], bbox_2d=sample.get("bbox_2d"),
+                                             max_pixels=sample.get("max_pixels"))
         record.update(image_metrics)
         if image_metrics["source_frame_count"] != 1:
             image.close()
@@ -643,6 +644,9 @@ def parse_args(argv=None):
     parser.add_argument("--speculative-config",
                         help='offline backend only: JSON vLLM speculative_config, e.g. {"method":"dspark","model":...,'
                              '"num_speculative_tokens":15}; omitted = plain decoding')
+    parser.add_argument("--mm-processor-kwargs",
+                        help='offline backend only: JSON vLLM mm_processor_kwargs, also used by the processor audit, '
+                             'e.g. {"max_slice_nums":1} for the MiniCPM-OCR LoRA; omitted = checkpoint defaults')
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--skip-processor-audit", action="store_true")
     parser.add_argument("--no-logprobs", action="store_true")
@@ -674,6 +678,14 @@ def parse_args(argv=None):
                 check_speculative_config(profile_for(args.model), json.loads(args.speculative_config))
             except ValueError as exc:
                 parser.error(str(exc))
+    if args.mm_processor_kwargs is not None:
+        if args.backend != "offline":
+            parser.error("--mm-processor-kwargs applies to the offline backend; configure an HTTP server at launch")
+        try:
+            if not isinstance(json.loads(args.mm_processor_kwargs), dict):
+                raise ValueError
+        except ValueError:
+            parser.error("--mm-processor-kwargs must be a JSON object")
     if args.served_model_name is None:
         args.served_model_name = "Xiaomi-OCR-0"
         if (Path(args.model) / "config.json").is_file():
@@ -781,14 +793,15 @@ def main(args=None):
         tokenizer = active().processor.tokenizer
     if not args.skip_processor_audit:
         try:
-            inspector = ProcessorAudit(args.model, args.trust_remote_code)
+            inspector = ProcessorAudit(args.model, args.trust_remote_code,
+                                       json.loads(args.mm_processor_kwargs) if args.mm_processor_kwargs else None)
             tokenizer = inspector.tokenizer
             dump_json(output / "processor_config.json", inspector.describe())
             for sample in samples:
                 sid = sample["sample_id"]
                 try:
-                    image, _ = (prepare_image(sample["images"][0], bbox_2d=sample["bbox_2d"])
-                                if "bbox_2d" in sample else prepare_image(sample["images"][0]))
+                    image, _ = prepare_image(sample["images"][0], bbox_2d=sample.get("bbox_2d"),
+                                             max_pixels=sample.get("max_pixels"))
                     try:
                         audit[sid] = (inspector.inspect(image, prompt=sample["prompt"])
                                       if "prompt" in sample else inspector.inspect(image))

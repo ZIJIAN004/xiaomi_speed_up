@@ -29,6 +29,16 @@ DATE_FIELDS = {"date_of_birth", "issue_date", "expiry_date"}
 # "country" metadata, not this field, so per-country statistics are unaffected.
 UNSCORED_FIELDS = {"document_type", "issuing_country"}
 SCORED_FIELDS = tuple(field for field in ASKED_FIELDS if field not in UNSCORED_FIELDS)
+# whole_card: the 16 keys of the whole-card LoRA prompt (specdec/dspark/kie_task.py FIELDS). That prompt states
+# document_type=identity_card and ISO3 issuing_country, so both are scored there.
+WHOLE_CARD_FIELDS = (
+    "card_access_number", "date_of_birth", "date_of_expiry", "date_of_issue",
+    "document_number", "document_type", "gender", "given_name",
+    "issuing_authority", "issuing_country", "nationality",
+    "personal_identification_number", "place_of_birth", "printed_initials",
+    "second_surname", "surname",
+)
+WHOLE_CARD_DATE_FIELDS = {"date_of_birth", "date_of_expiry", "date_of_issue"}
 
 
 def parse_json(text: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -113,7 +123,12 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--predictions", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--task", choices=("idspace", "whole_card"), default="idspace")
     args = parser.parse_args()
+    if args.task == "whole_card":
+        scored, date_fields, unscored = WHOLE_CARD_FIELDS, WHOLE_CARD_DATE_FIELDS, set()
+    else:
+        scored, date_fields, unscored = SCORED_FIELDS, DATE_FIELDS, UNSCORED_FIELDS
 
     rows = [json.loads(line) for line in args.manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
     overall = new_bucket()
@@ -129,11 +144,11 @@ def main() -> int:
         text = prediction_path.read_text(encoding="utf-8") if prediction_path.is_file() else ""
         prediction, error = parse_json(text)
         # Score only requested fields that have a real label; a null label is not a scoreable target.
-        fields = [field for field in SCORED_FIELDS if norm(target.get(field)) not in (None, "")]
+        fields = [field for field in scored if norm(target.get(field)) not in (None, "")]
         results = {}
         correct = 0
         for field in fields:
-            convert = norm_date if field in DATE_FIELDS else norm
+            convert = norm_date if field in date_fields else norm
             expected = convert(target.get(field))
             actual = convert(prediction.get(field)) if prediction is not None else None
             results[field] = actual == expected
@@ -170,7 +185,9 @@ def main() -> int:
             for group, values in grouped.items()
         },
         "per_sample": per_sample,
-        "unscored_fields": sorted(UNSCORED_FIELDS),
+        "task": args.task,
+        "scored_fields": list(scored),
+        "unscored_fields": sorted(unscored),
         "metric_definition": "JSON parsing strips an optional markdown fence, unwraps a single-object list [{...}], and accepts the first JSON object; only the prompt-requested fields with a non-null label are scored (null labels and never-requested label keys are excluded); document_type and issuing_country are not scored because labels use a vocabulary the prompt does not state; by_group.country comes from manifest metadata, independent of issuing_country; dates are normalized day-first to YYYY-MM-DD on both sides; other values use exact equality after string trim; missing fields are incorrect; extra prediction fields do not affect field_accuracy but prevent object_exact_match. Each subgroup reports sample-level JSON validity/exact match, micro field accuracy, and per-field accuracy.",
     }
     args.output.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

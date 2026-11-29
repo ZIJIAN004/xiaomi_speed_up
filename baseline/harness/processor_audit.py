@@ -19,7 +19,13 @@ PROMPT = (
 MAX_IMAGE_SIDE = 2048
 
 
-def prepare_image(path, bbox_2d=None):
+def prepare_image(path, bbox_2d=None, max_pixels=None):
+    """Read, decode, optionally crop, then bound the image the way the served model was trained.
+
+    ``max_pixels`` (per-sample, e.g. 262144 for the MiniCPM-OCR whole-card LoRA) shrinks the image to at most
+    that many pixels with the LoRA's own rule (sqrt ratio, int() per side, LANCZOS; specdec/dspark/kie_task.py
+    open_image). The MAX_IMAGE_SIDE cap still applies afterwards (a no-op for any budget-bounded card).
+    """
     from PIL import Image
     start = time.perf_counter()
     cpu_start = time.thread_time()
@@ -41,6 +47,13 @@ def prepare_image(path, bbox_2d=None):
         image = cropped
     crop_ms = (time.perf_counter() - crop_start) * 1000 if bbox_2d is not None else None
     original = image.size
+    if max_pixels is not None and image.width * image.height > max_pixels:
+        import math
+        ratio = math.sqrt(max_pixels / (image.width * image.height))
+        shrunk = image.resize((max(1, int(image.width * ratio)), max(1, int(image.height * ratio))),
+                              Image.Resampling.LANCZOS)
+        image.close()
+        image = shrunk
     if max(image.size) > MAX_IMAGE_SIDE:
         image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
     prep_end = time.perf_counter()
@@ -49,6 +62,7 @@ def prepare_image(path, bbox_2d=None):
                    "original_width": original[0], "original_height": original[1],
                    "original_pixels": original[0] * original[1],
                    "image_megapixels": original[0] * original[1] / 1e6,
+                   "client_pixel_budget": max_pixels,
                    "client_resized_width": image.width, "client_resized_height": image.height,
                    "source_frame_count": frames, "processed_frame_index": 0,
                    "file_io_time_ms": (read_end - start) * 1000,
@@ -60,12 +74,14 @@ def prepare_image(path, bbox_2d=None):
 
 
 class ProcessorAudit:
-    def __init__(self, model, trust_remote_code=False):
+    def __init__(self, model, trust_remote_code=False, processor_kwargs=None):
         from transformers import AutoConfig, AutoProcessor
         self.processor = AutoProcessor.from_pretrained(model, trust_remote_code=trust_remote_code)
         self.config = AutoConfig.from_pretrained(model, trust_remote_code=trust_remote_code)
         self.tokenizer = self.processor.tokenizer
         self.model = model
+        # The same per-call processor options the engine gets as mm_processor_kwargs (e.g. max_slice_nums=1).
+        self.processor_kwargs = dict(processor_kwargs or {})
         from baseline.harness.model_profiles import image_first
         self.image_first = image_first(model)  # must match the order offline_backend sends
 
@@ -77,6 +93,7 @@ class ProcessorAudit:
                 "image_processor": self.processor.image_processor.to_dict()
                 if hasattr(self.processor, "image_processor") else None,
                 "chat_template": getattr(self.processor, "chat_template", None),
+                "processor_call_kwargs": self.processor_kwargs,
                 "scope": "separate local processor audit; reconcile input length with server usage"}
 
     def inspect(self, image, prompt=PROMPT):
@@ -85,7 +102,7 @@ class ProcessorAudit:
         messages = [{"role": "user", "content": user_content(prompt, image, getattr(self, "image_first", False))}]
         template = self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        inputs = self.processor(text=[template], images=[image], return_tensors="pt")
+        inputs = self.processor(text=[template], images=[image], return_tensors="pt", **self.processor_kwargs)
         elapsed = (time.perf_counter() - start) * 1000
         ids = inputs["input_ids"][0].tolist()
         mask = inputs.get("attention_mask")

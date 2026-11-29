@@ -107,6 +107,9 @@ class OfflineBackend:
         from baseline.harness.model_profiles import engine_kwargs, image_first
         self.image_first = image_first(self.args.model)  # each model's official message order; prompt text unchanged
         self.engine_kwargs = engine_kwargs(self.args.model)
+        if getattr(self.args, "mm_processor_kwargs", None):
+            # Same image processing the served checkpoint was trained with (e.g. max_slice_nums=1).
+            self.engine_kwargs["mm_processor_kwargs"] = json.loads(self.args.mm_processor_kwargs)
         self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
             model=self.args.model, served_model_name=self.args.served_model_name,
             tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
