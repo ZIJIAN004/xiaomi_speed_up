@@ -95,6 +95,21 @@ def parse_args(argv=None):
     p.add_argument("--init-seed", type=int, default=None, help="seed of --random-init (default: --seed)")
     p.add_argument("--stop-after-steps", type=int, default=0,
                    help="stop after N optimizer steps without shortening the LR schedule (unlike --max-steps)")
+    # Block-level vocabulary routing (specdec/insight/vocab_router.py).
+    p.add_argument("--route-mode", choices=("off", "router", "joint", "static", "oracle"), default="off",
+                   help="router: draft frozen, train the router; joint: draft + router; static: fixed "
+                        "frequency shortlist (control); oracle: needed groups only (upper bound, eval)")
+    p.add_argument("--route-groups", type=Path, default=None, help="grouping file from group_lm_head.py")
+    p.add_argument("--router-init", type=Path, default=None, help="router.pt to start from (joint after router)")
+    p.add_argument("--router-width", type=int, default=1024)
+    p.add_argument("--router-lr", type=float, default=1e-3)
+    p.add_argument("--router-alpha", type=float, default=1.0, help="weight of the router BCE in the total loss")
+    p.add_argument("--route-threshold", type=float, default=0.5, help="select a group when p >= threshold")
+    p.add_argument("--route-pos-weight", type=float, default=10.0, help="BCE weight lambda of needed groups")
+    p.add_argument("--route-fallback", type=float, default=0.7,
+                   help="use the full draft head when the shortlist exceeds this fraction of the vocab")
+    p.add_argument("--static-size", type=int, default=0,
+                   help="static mode: shortlist = the N most frequent training-answer draft tokens")
     p.add_argument("--select-metric", choices=("eal", "accept_len"), default="eal",
                    help="validation metric for best/: eal = greedy (temperature 0, as served), "
                         "accept_len = rejection-sampling expectation")
@@ -126,6 +141,26 @@ def parse_args(argv=None):
         args.init_seed = args.seed
     if args.stop_after_steps < 0:
         p.error("stop-after-steps must be >= 0")
+    if args.route_mode != "off":
+        if args.route_groups is None:
+            p.error("--route-mode needs --route-groups")
+        if args.route_mode == "static" and args.static_size < 1:
+            p.error("--route-mode static needs --static-size N")
+        if args.route_mode in ("router", "joint") and args.eval_only and args.router_init is None:
+            p.error("evaluating a routed draft needs --router-init")
+        if args.route_mode == "oracle" and not args.eval_only:
+            p.error("--route-mode oracle is evaluation only (--eval-only)")
+        if args.route_mode == "router" and args.resume is not None:
+            p.error("--route-mode router trains a frozen --init-draft; it does not resume a draft run")
+        if not 0 < args.route_threshold < 1 or not 0 < args.route_fallback <= 1:
+            p.error("route-threshold must be in (0, 1) and route-fallback in (0, 1]")
+        if args.require_loss_decrease:
+            # routed losses (sub-vocab softmax / router BCE) are not comparable with the init draft's
+            print("[train_dspark] routed run: selecting checkpoints by "
+                  f"{args.select_metric} only (--no-require-loss-decrease)", flush=True)
+            args.require_loss_decrease = False
+    elif args.router_init or args.route_groups or args.static_size:
+        p.error("routing options need --route-mode")
     return args
 
 
@@ -209,6 +244,55 @@ class Pipeline:
         self.call_kwargs = train_kwargs
         self.max_anchors = args.max_anchors
         self.profile = args.profile_stages
+        self.route_mode, self.router, self.routed = args.route_mode, None, None
+        if args.route_mode != "off":
+            self._setup_routing(args, device)
+
+    def _setup_routing(self, args, device):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "insight"))
+        import numpy as np
+        from vocab_common import answer_sequences, draft_counts, inverse_lookup, load_groups, to_draft
+        from vocab_router import RouteConfig, RouteTables, VocabRouter, load_router, routed_dspark_forward
+
+        groups = load_groups(args.route_groups)
+        if not torch.equal(groups["target_ids"].long(), self.draft.target_ids.long()):
+            raise ValueError(f"{args.route_groups} was built for another draft vocabulary")
+        static_ids = None
+        if args.route_mode == "static":
+            tokenizer = self.processor.tokenizer
+            seqs = to_draft(answer_sequences(args.train_jsonl, tokenizer),
+                            inverse_lookup(self.draft.target_ids, self.model.verifier_vocab_size))
+            counts = draft_counts(seqs, self.draft.target_ids.numel())
+            order = np.lexsort((np.arange(counts.size), -counts))[:args.static_size]
+            static_ids = torch.from_numpy(np.sort(order))
+            print(f"static shortlist: {static_ids.numel()} most frequent training tokens "
+                  f"({counts[order].sum() / counts.sum():.2%} of training answer tokens)", flush=True)
+        self.tables = RouteTables(torch.from_numpy(groups["token_group"]), groups["num_groups"],
+                                  static_ids).to(device)
+        self.route_cfg = RouteConfig(mode=args.route_mode, threshold=args.route_threshold,
+                                     pos_weight=args.route_pos_weight, gamma=args.decay_gamma,
+                                     fallback=args.route_fallback, router_alpha=args.router_alpha)
+        if args.route_mode in ("router", "joint"):
+            if args.router_init is not None:
+                self.router = load_router(args.router_init)
+                if self.router.num_groups != groups["num_groups"]:
+                    raise ValueError("router and grouping disagree on the number of groups")
+            else:
+                with torch.random.fork_rng(devices=[]):
+                    torch.manual_seed(args.init_seed)
+                    self.router = VocabRouter(self.model.config.transformer_layer_config.hidden_size,
+                                              groups["num_groups"], args.router_width)
+            self.router = self.router.to(device)
+        if args.route_mode == "router":   # the draft stays exactly as loaded
+            for param in self.model.parameters():
+                param.requires_grad_(False)
+            self.trainable = []
+        fn = routed_dspark_forward
+        self.routed = fn if args.no_compile else torch.compile(fn)
+        print(f"routing: mode={args.route_mode} groups={groups['num_groups']} "
+              f"shared={int(self.tables.shared.sum())} threshold={args.route_threshold} "
+              f"fallback={args.route_fallback} router={'none' if self.router is None else args.router_init or 'new'}",
+              flush=True)
 
     def draft_batch(self, raw):
         """Target features + ids + mask of one collated sample, in the layout the draft forward takes."""
@@ -223,7 +307,11 @@ class Pipeline:
         t1 = cuda_time(self.profile)
         batch = draft_inputs(features, inputs["input_ids"], loss_mask)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            _, loss, metrics = self.model(**batch, **self.call_kwargs)
+            if self.routed is None:
+                _, loss, metrics = self.model(**batch, **self.call_kwargs)
+            else:
+                loss, metrics = self.routed(self.model, self.router, self.tables, self.route_cfg,
+                                            **batch, **self.call_kwargs)
         t2 = cuda_time(self.profile)
         anchors = int(loss_mask[:, :-self.model.block_size].sum())
         return loss, metrics, {"seq_len": inputs["input_ids"].shape[1], "valid_anchors": anchors,
@@ -235,6 +323,8 @@ class Pipeline:
 def evaluate(pipe: Pipeline, loader, seed: int, limit: int = 0) -> dict[str, float]:
     was_training = pipe.model.training
     pipe.model.eval()
+    if pipe.router is not None:
+        pipe.router.eval()
     sums: dict[str, float] = {}
     n = truncated = 0
     with torch.random.fork_rng(devices=[pipe.device]):
@@ -247,6 +337,8 @@ def evaluate(pipe: Pipeline, loader, seed: int, limit: int = 0) -> dict[str, flo
             if limit and n >= limit:
                 break
     pipe.model.train(was_training)
+    if pipe.router is not None:
+        pipe.router.train(was_training)
     out = {f"val/{k}": v for k, v in reduce_metrics(sums).items()}
     out["val/samples"] = n
     out["val/anchors_truncated_frac"] = truncated / max(n, 1)
@@ -278,7 +370,8 @@ def save_trainer_state(path: Path, payload: dict) -> None:
 def print_metrics(tag: str, metrics: dict[str, float]) -> None:
     keys = [k for k in metrics if k.split("/")[-1] in
             ("loss", "eal", "accept_len", "accept_rate", "full_acc", "confidence_abs_error", "samples",
-             "anchors_truncated_frac")]
+             "anchors_truncated_frac", "route_shortlist_frac", "route_recall", "route_fallback", "route_groups",
+             "route_needed_groups", "route_bce")]
     print(f"{tag} " + " ".join(f"{k}={metrics[k]:.4f}" for k in keys), flush=True)
     positions = sorted((int(k.split("/")[-1].split("_")[1]), v) for k, v in metrics.items()
                        if k.split("/")[-1].startswith("position_") and k.endswith("_acc"))
@@ -326,14 +419,26 @@ def main(argv=None):
     loader = DataLoader(train_set, batch_size=1, shuffle=True, collate_fn=collate_single,
                         generator=generator, num_workers=2)
     params = [p for p in pipe.model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay, fused=True)
     updates_per_epoch = math.ceil(len(loader) / args.grad_accum)
     total_updates = args.epochs * updates_per_epoch
     if args.max_steps:
         total_updates = min(total_updates, args.max_steps)
     warmup = max(1, round(total_updates * args.warmup_ratio))
     from transformers import get_linear_schedule_with_warmup
-    scheduler = get_linear_schedule_with_warmup(optimizer, warmup, total_updates)
+    optimizer = scheduler = None
+    if params:   # empty in --route-mode router (frozen draft)
+        optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay, fused=True)
+        scheduler = get_linear_schedule_with_warmup(optimizer, warmup, total_updates)
+    # The router has its own optimizer, so a draft run can be resumed with a router added.
+    router_params = list(pipe.router.parameters()) if pipe.router is not None else []
+    router_optimizer = router_scheduler = None
+    if router_params:
+        router_optimizer = torch.optim.AdamW(router_params, lr=args.router_lr, weight_decay=args.weight_decay,
+                                             fused=True)
+        router_scheduler = get_linear_schedule_with_warmup(router_optimizer, warmup, total_updates)
+    if optimizer is None and router_optimizer is None:
+        raise ValueError("nothing to train")
+    lr_scheduler = scheduler or router_scheduler
 
     start_epoch, opt_step, global_step = 0, 0, 0
     best, history = None, []
@@ -345,6 +450,13 @@ def main(argv=None):
         pipe.model.load_state_dict(state["trainable"], strict=False)
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
+        if pipe.router is not None and state.get("router") is not None:   # resuming a routed run itself
+            pipe.router.load_state_dict(state["router"])
+            router_optimizer.load_state_dict(state["router_optimizer"])
+            router_scheduler.load_state_dict(state["router_scheduler"])
+        elif router_scheduler is not None:   # router added to a draft run: same LR position as the draft
+            for _ in range(state["opt_step"]):
+                router_scheduler.step()
         random.setstate(state["rng"]["python"])
         torch.set_rng_state(state["rng"]["torch"])
         torch.cuda.set_rng_state_all(state["rng"]["cuda"])
@@ -371,8 +483,24 @@ def main(argv=None):
                 "opt_step": opt_step, "metrics": metrics,
                 "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}}
 
+    def zero_grad():
+        for opt in (optimizer, router_optimizer):
+            if opt is not None:
+                opt.zero_grad(set_to_none=True)
+
+    def save_router_files(*dirs):
+        if pipe.router is None:
+            return
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "insight"))
+        from vocab_router import save_router
+        for directory in dirs:
+            save_router(directory / "router.pt", pipe.router, args.route_groups,
+                        {"route_threshold": args.route_threshold, "route_fallback": args.route_fallback})
+
     pipe.model.train()
-    optimizer.zero_grad(set_to_none=True)
+    if pipe.router is not None:
+        pipe.router.train()
+    zero_grad()
     stop = False
     started, start_global = time.perf_counter(), global_step
     for epoch in range(start_epoch, args.epochs):
@@ -395,14 +523,22 @@ def main(argv=None):
             truncated += int(info["anchors_truncated"])
             global_step += 1
             if step - group_start + 1 == group_size:
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(params, args.grad_clip))
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
+                grad_norm = float("nan")
+                if optimizer is not None:
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(params, args.grad_clip))
+                    optimizer.step()
+                    scheduler.step()
+                if router_optimizer is not None:
+                    router_norm = float(torch.nn.utils.clip_grad_norm_(router_params, args.grad_clip))
+                    if optimizer is None:
+                        grad_norm = router_norm
+                    router_optimizer.step()
+                    router_scheduler.step()
+                zero_grad()
                 opt_step += 1
                 if opt_step % args.log_every == 0 or opt_step == total_updates:
                     logged = {f"train/{k}": v for k, v in reduce_metrics(window).items()}
-                    logged.update({"train/lr": scheduler.get_last_lr()[0], "train/grad_norm": grad_norm,
+                    logged.update({"train/lr": lr_scheduler.get_last_lr()[0], "train/grad_norm": grad_norm,
                                    "train/epoch": epoch, "perf/samples_per_sec":
                                    (global_step - start_global)
                                    / max(time.perf_counter() - started, 1e-9),
@@ -443,6 +579,7 @@ def main(argv=None):
             # epoch_XX/ keeps every improving epoch; best/ is always the latest of them.
             save_official(pipe.draft, args.output_dir / f"epoch_{epoch:02d}", save_info(epoch, val_metrics))
             save_official(pipe.draft, args.output_dir / "best", save_info(epoch, val_metrics))
+            save_router_files(args.output_dir / f"epoch_{epoch:02d}", args.output_dir / "best")
             print(f"epoch={epoch} improved: {select}={best[select]:.4f} val/loss={best['val/loss']:.4f}; "
                   f"saved epoch_{epoch:02d}/ and best/", flush=True)
         elif val_metrics:
@@ -450,9 +587,15 @@ def main(argv=None):
                   f"{best[select]:.4f}, val/loss {val_metrics['val/loss']:.4f} vs {best['val/loss']:.4f}); "
                   "best/ unchanged", flush=True)
         last = save_official(pipe.draft, args.output_dir / "last", save_info(epoch, val_metrics))
+        save_router_files(last)
         save_trainer_state(last / "trainer_state.pt", {
-            "trainable": trainable_state(pipe.model), "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(), "epoch": epoch, "opt_step": opt_step,
+            "trainable": trainable_state(pipe.model),
+            "optimizer": optimizer.state_dict() if optimizer is not None else None,
+            "scheduler": scheduler.state_dict() if scheduler is not None else None,
+            "router": pipe.router.state_dict() if pipe.router is not None else None,
+            "router_optimizer": router_optimizer.state_dict() if router_optimizer is not None else None,
+            "router_scheduler": router_scheduler.state_dict() if router_scheduler is not None else None,
+            "epoch": epoch, "opt_step": opt_step,
             "global_step": global_step, "best": best, "history": history,
             "rng": {"python": random.getstate(), "torch": torch.get_rng_state(),
                     "cuda": torch.cuda.get_rng_state_all(), "loader": generator.get_state()},

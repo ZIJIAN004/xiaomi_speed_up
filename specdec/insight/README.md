@@ -62,3 +62,16 @@ TASK=whole_card bash specdec/insight/run_vocab_route.sh sweep-a   # or TASK=kie
 1. Grouping B and the rule baseline (digits / CJK / Latin / punctuation), measured with the same coverage script.
 2. Measurement 2: vLLM profiling of one round (target verify, draft backbone, `lm_head`, Markov loop). It turns the oracle shortlist into an upper bound on end-to-end speedup.
 3. The block router and its training (design under discussion, not implemented).
+
+## Router and joint training (vocab_router.py)
+
+`train_dspark.py --route-mode router|joint|static|oracle --route-groups <A_*.pt>` trains/evaluates a draft
+whose lm_head + Markov W2 may only propose the block's shortlist (shared set + router-selected groups,
+full-head fallback above `--route-fallback`). The router reads the frozen target's final hidden state at
+the block anchor. Reported eal/accept_len score the inference shortlist against the unmasked target; the
+loss uses the training shortlist (inference shortlist + oracle groups). See the module docstring.
+
+First experiment (whole_card, 1920-token task vocabulary, K=8, shared 128, same random init):
+`bash specdec/insight/run_route_experiment.sh` (GPU 0, in tmux) runs e1 -> router || full2 -> joint ||
+static -> oracle and threshold-sweep evaluations under `runs/vocab_route/exp_K8_S128_seed42/`.
+Tests: `python -m unittest specdec/insight/test_vocab_router.py`.
