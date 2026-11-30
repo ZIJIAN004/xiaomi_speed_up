@@ -2,3 +2,5 @@
 *.sh text eol=lf
 baseline/**/*.py text eol=lf
 specdec/**/*.py text eol=lf
+vllm_patches/**/*.py text eol=lf
+vllm_patches/**/*.diff -text

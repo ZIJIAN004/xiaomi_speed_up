@@ -1,0 +1,2375 @@
+diff --git a/tests/kernels/mamba/test_gdn_static_core_capture.py b/tests/kernels/mamba/test_gdn_static_core_capture.py
+new file mode 100644
+index 000000000000..8dd545f2c057
+--- /dev/null
++++ b/tests/kernels/mamba/test_gdn_static_core_capture.py
+@@ -0,0 +1,371 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Breakable CUDA graph capture of the static GDN core.
++
++The breakable CUDA graph of a token count captures the GDN core when the
++metadata builder stages its capture buffers, and replays it for every batch
++padded to that count. One graph, captured once, must equal the eager
++`_forward_core` bitwise for batches of every kind: the core output and every
++conv and SSM state block except the null block, which pad rows may write.
++With prefix caching (Mamba "align" mode) the state indices select each row's
++current block, and a prefill chunk ends at a block boundary, so its final state
++is the block's checkpoint.
++"""
++
++from __future__ import annotations
++
++import types
++from dataclasses import replace
++from unittest.mock import patch
++
++import pytest
++import torch
++
++from tests.v1.attention.utils import (
++    BatchSpec,
++    create_common_attn_metadata,
++    create_vllm_config,
++)
++from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
++from vllm.config import CUDAGraphMode, SpeculativeConfig, set_current_vllm_config
++from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
++from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
++    ChunkGatedDeltaRule,
++    QwenGatedDeltaNetAttention,
++    _qwen_gdn_attention_core_fused_norm_packed_is_capturable,
++    _qwen_gdn_attention_core_is_capturable,
++)
++from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
++from vllm.platforms import current_platform
++from vllm.utils.math_utils import cdiv
++from vllm.v1.attention.backends.gdn_attn import (
++    GDNAttentionMetadata,
++    GDNAttentionMetadataBuilder,
++)
++from vllm.v1.kv_cache_interface import MambaSpec
++
++H = 4  # key heads
++HV = 8  # value heads
++K = 128  # head_k_dim
++V = 128  # head_v_dim
++CONV_KERNEL = 4
++CONV_DIM = 2 * H * K + HV * V
++NUM_SPEC = 2
++BLOCK_SIZE = 16
++PREFIX = "model.layers.0.linear_attn"
++# Capacity of the builder's buffers, and the token count of the graph.
++MAX_NUM_SEQS = 16
++MAX_NUM_BATCHED_TOKENS = 128
++NUM_CAPTURED_TOKENS = 64
++NUM_STATE_BLOCKS = 256
++
++# (seq_lens, query_lens, num_decode_draft_tokens, is_prefilling), decode rows
++# first as the scheduler orders them; None leaves a field unset.
++BATCHES = {
++    "spec_only": ([20, 30, 9], [3, 3, 3], [2, 2, 2], None),
++    "prefill_only": ([40, 57], [40, 17], [-1, -1], None),
++    "spec_and_prefill": ([20, 65, 100], [3, 1, 50], [2, -1, -1], None),
++    "decode_and_prefill": ([40, 41, 200], [1, 1, 60], None, None),
++    "one_token_prefills": ([40, 1, 1], [1, 1, 1], None, [False, True, True]),
++    "spec_and_one_token_prefills": ([30, 1, 1], [3, 1, 1], [2, -1, -1], None),
++    "max_sequences": (
++        [30] * 6 + [10] * 10,
++        [3] * 6 + [2] * 10,
++        [2] * 6 + [-1] * 10,
++        None,
++    ),
++    "all_tokens": ([30, 90], [3, 61], [2, -1], None),
++    "zero_length_rows": ([40, 100, 16, 16], [1, 50, 0, 0], None, None),
++    "spec_and_zero_length_rows": ([65, 20, 16], [1, 3, 0], [-1, 2, -1], None),
++    # Prefix caching ("align"): a chunk from a cached prefix to a block
++    # boundary, a chunk that starts after a cached prefix, and spec decodes
++    # whose tokens cross a block boundary next to a prefill.
++    "prefill_to_block_boundary": ([64, 48], [32, 16], [-1, -1], None),
++    "prefill_after_cached_prefix": ([80], [32], [-1], None),
++    "spec_across_block_boundary_and_prefill": (
++        [33, 34, 64],
++        [3, 3, 16],
++        [2, 2, -1],
++        None,
++    ),
++    # Eager runs causal_conv1d_update on a batch of only non-spec decodes,
++    # the captured core causal_conv1d_fn, so only this one may differ.
++    "decode_only": ([40, 30, 20], [1, 1, 1], None, None),
++}
++NOT_BITWISE_BATCHES = {"decode_only"}
++# Tolerance of NOT_BITWISE_BATCHES: the conv rounding reaches the state.
++NOT_BITWISE_TOLERANCE = 6e-2
++
++
++def _make_builder(
++    device: torch.device, mamba_cache_mode: str
++) -> GDNAttentionMetadataBuilder:
++    vllm_config = create_vllm_config(
++        model_name="Qwen/Qwen3.5-0.8B",
++        block_size=BLOCK_SIZE,
++        max_num_seqs=MAX_NUM_SEQS,
++        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
++        hf_config_override={"linear_key_head_dim": K},
++    )
++    vllm_config.additional_config = {"gdn_prefill_backend": "triton"}
++    vllm_config.speculative_config = SpeculativeConfig(
++        method="ngram", num_speculative_tokens=NUM_SPEC
++    )
++    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
++    builder = GDNAttentionMetadataBuilder(
++        kv_cache_spec=MambaSpec(
++            block_size=BLOCK_SIZE,
++            shapes=((16, 64),),
++            dtypes=(torch.float16,),
++        ),
++        layer_names=[PREFIX],
++        vllm_config=vllm_config,
++        device=device,
++    )
++    # Breakable PIECEWISE graphs on MRV2 enable it; the test needs only the
++    # buffers.
++    builder.captures_mixed_batches = True
++    return builder
++
++
++def _build(
++    builder: GDNAttentionMetadataBuilder, name: str, device: torch.device
++) -> GDNAttentionMetadata:
++    seq_lens, query_lens, draft_tokens, is_prefilling = BATCHES[name]
++    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
++    # A distinct state block per entry; block 0 is the null block. "align"
++    # mode takes the 1 + NUM_SPEC blocks from each row's current block on.
++    num_block_cols = NUM_SPEC + 1
++    if builder.vllm_config.cache_config.mamba_cache_mode == "align":
++        num_block_cols += cdiv(max(seq_lens), BLOCK_SIZE) - 1
++    block_table = 1 + torch.randperm(NUM_STATE_BLOCKS - 1, device=device)[
++        : batch.batch_size * num_block_cols
++    ].view(batch.batch_size, num_block_cols).to(torch.int32)
++    common = create_common_attn_metadata(batch, BLOCK_SIZE, device).replace(
++        block_table_tensor=block_table
++    )
++    if is_prefilling is not None:
++        common = common.replace(is_prefilling=torch.tensor(is_prefilling))
++    kwargs = {}
++    if draft_tokens is not None:
++        kwargs["num_decode_draft_tokens_cpu"] = torch.tensor(
++            draft_tokens, dtype=torch.int32
++        )
++        kwargs["num_accepted_tokens"] = torch.randint(
++            1, NUM_SPEC + 2, (batch.batch_size,), dtype=torch.int32, device=device
++        )
++    return builder.build(common_prefix_len=0, common_attn_metadata=common, **kwargs)
++
++
++def _build_layer(
++    vllm_config, kv_cache, A_log, dt_bias, conv_weight, conv_bias, norm_weight
++):
++    """A minimal object that runs the real `_forward_core` and
++    `_forward_core_fused_norm` bound to it."""
++    layer = types.SimpleNamespace(
++        prefix=PREFIX,
++        enable_packed_recurrent_decode=False,
++        tp_size=1,
++        num_k_heads=H,
++        num_v_heads=HV,
++        head_k_dim=K,
++        head_v_dim=V,
++        key_dim=H * K,
++        value_dim=HV * V,
++        activation="silu",
++        A_log=A_log,
++        dt_bias=dt_bias,
++        conv1d=types.SimpleNamespace(weight=conv_weight, bias=conv_bias),
++        kv_cache=kv_cache,
++        norm=types.SimpleNamespace(
++            weight=norm_weight,
++            bias=None,
++            eps=1e-6,
++            group_size=None,
++            norm_before_gate=True,
++            activation="silu",
++        ),
++        # The fused CUDA MTP kernel is not the eager reference of a capture.
++        gdn_decode_kernel="triton",
++    )
++    with set_current_vllm_config(vllm_config):
++        layer.chunk_gated_delta_rule = ChunkGatedDeltaRule()
++    layer.gdn_prefill_backend = layer.chunk_gated_delta_rule.gdn_prefill_backend
++    for name in (
++        "rearrange_mixed_qkv",
++        "_forward_core",
++        "_capture_static_core",
++        "_forward_core_static",
++        "_forward_core_fused_norm",
++        "_can_use_fused_gdn_mtp_decode",
++        "_rms_norm_gated_cuda",
++    ):
++        method = getattr(QwenGatedDeltaNetAttention, name)
++        setattr(layer, name, types.MethodType(method, layer))
++    return layer
++
++
++def _run_core(layer, fused_norm: bool, inputs: dict[str, torch.Tensor]) -> None:
++    if fused_norm:
++        layer._forward_core_fused_norm(**inputs)
++    else:
++        inputs = {name: x for name, x in inputs.items() if name != "output_gate"}
++        layer._forward_core(**inputs)
++
++
++def _forward_context(meta: GDNAttentionMetadata, mode: CUDAGraphMode):
++    context = types.SimpleNamespace(
++        attn_metadata={PREFIX: meta}, cudagraph_runtime_mode=mode
++    )
++    return patch.object(
++        qwen_gdn_linear_attn, "get_forward_context", return_value=context
++    )
++
++
++@pytest.mark.skipif(
++    not current_platform.is_cuda() or current_platform.is_device_capability_family(100),
++    reason="Needs CUDA graphs and the Triton/FLA chunk kernels (not on SM10x).",
++)
++@pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
++@pytest.mark.parametrize("fused_norm", [False, True])
++@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
++def test_captured_static_core_matches_eager(
++    state_dtype: torch.dtype, fused_norm: bool, mamba_cache_mode: str
++) -> None:
++    from vllm.utils.torch_utils import _current_stream_tls
++
++    torch.manual_seed(0)
++    device = torch.device("cuda")
++    builder = _make_builder(device, mamba_cache_mode)
++    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
++        1, H, HV, K, V, CONV_KERNEL, num_spec=NUM_SPEC
++    )
++    conv_state = (
++        torch.randn(NUM_STATE_BLOCKS, *conv_shape, dtype=torch.bfloat16, device=device)
++        * 0.05
++    )
++    ssm_state = (
++        torch.randn(NUM_STATE_BLOCKS, *ssm_shape, dtype=state_dtype, device=device)
++        * 0.05
++    )
++    weights = (
++        torch.randn(HV, dtype=torch.float32, device=device) * 0.1,
++        torch.randn(HV, dtype=torch.float32, device=device) * 0.1,
++        torch.randn(CONV_DIM, 1, CONV_KERNEL, dtype=torch.bfloat16, device=device)
++        * 0.1,
++        torch.randn(CONV_DIM, dtype=torch.bfloat16, device=device) * 0.1,
++        torch.randn(V, dtype=torch.bfloat16, device=device),
++    )
++    captured, eager = (
++        _build_layer(
++            builder.vllm_config, (conv_state.clone(), ssm_state.clone()), *weights
++        )
++        for _ in range(2)
++    )
++    # Static inputs of the graph; their pad rows hold random tokens too.
++    inputs = {
++        "mixed_qkv": torch.empty(NUM_CAPTURED_TOKENS, CONV_DIM),
++        "b": torch.empty(NUM_CAPTURED_TOKENS, HV),
++        "a": torch.empty(NUM_CAPTURED_TOKENS, HV),
++        "output_gate": torch.empty(NUM_CAPTURED_TOKENS, HV, V),
++        "core_attn_out": torch.empty(NUM_CAPTURED_TOKENS, HV, V),
++    }
++    inputs = {
++        name: x.to(device=device, dtype=torch.bfloat16).normal_(0, 0.1)
++        for name, x in inputs.items()
++    }
++
++    prev_stream = getattr(_current_stream_tls, "value", None)
++    try:
++        with torch.cuda.stream(torch.cuda.Stream()):
++            meta = _build(builder, "spec_and_prefill", device)
++            with (
++                _forward_context(meta, CUDAGraphMode.PIECEWISE),
++                BreakableCUDAGraphCapture() as capture,
++            ):
++                # Keep the first graph segment non-empty.
++                inputs["core_attn_out"].zero_()
++                _run_core(captured, fused_norm, inputs)
++            assert capture.num_eager_breaks == 0
++
++            for name in BATCHES:
++                meta = _build(builder, name, device)
++                for tensor in inputs.values():
++                    tensor.normal_(0, 0.1)
++                for layer in (captured, eager):
++                    layer.kv_cache[0].copy_(conv_state)
++                    layer.kv_cache[1].copy_(ssm_state)
++                eager_inputs = {name: x.clone() for name, x in inputs.items()}
++                eager_inputs["core_attn_out"].zero_()
++                capture.replay()
++
++                with _forward_context(meta, CUDAGraphMode.NONE):
++                    _run_core(eager, fused_norm, eager_inputs)
++                actual = (inputs["core_attn_out"], *captured.kv_cache)
++                expected = (eager_inputs["core_attn_out"], *eager.kv_cache)
++                for i, (actual_tensor, expected_tensor) in enumerate(
++                    zip(actual, expected)
++                ):
++                    if i > 0:
++                        # Pad rows may write the null state block.
++                        actual_tensor = actual_tensor[1:]
++                        expected_tensor = expected_tensor[1:]
++                    if name in NOT_BITWISE_BATCHES:
++                        torch.testing.assert_close(
++                            actual_tensor,
++                            expected_tensor,
++                            atol=NOT_BITWISE_TOLERANCE,
++                            rtol=NOT_BITWISE_TOLERANCE,
++                        )
++                    else:
++                        assert torch.equal(actual_tensor, expected_tensor), name
++    finally:
++        _current_stream_tls.value = prev_stream
++
++
++def test_core_breaks_unless_static_form_applies() -> None:
++    """The GDN core ops are captured only inside a breakable PIECEWISE capture
++    whose staged capture buffers hold the batch; otherwise they break."""
++    num_buffer_tokens = 16
++    meta = GDNAttentionMetadata(
++        num_prefills=1,
++        num_prefill_tokens=1,
++        num_decodes=0,
++        num_decode_tokens=0,
++        num_spec_decodes=0,
++        num_spec_decode_tokens=0,
++        num_actual_tokens=1,
++        capture_buffers={"non_spec_token_indx": torch.empty(num_buffer_tokens)},
++    )
++
++    def capturable(
++        meta: GDNAttentionMetadata = meta,
++        mode: CUDAGraphMode = CUDAGraphMode.PIECEWISE,
++        capture_active: bool = True,
++        num_tokens: int = num_buffer_tokens,
++        use_aiter: bool = False,
++    ) -> list[bool]:
++        """Decisions of the core op and the fused-norm op."""
++        qkv = torch.empty(num_tokens, 1)
++        with (
++            _forward_context(meta, mode),
++            patch.object(
++                BreakableCUDAGraphCapture, "is_active", return_value=capture_active
++            ),
++        ):
++            return [
++                _qwen_gdn_attention_core_is_capturable(
++                    qkv, qkv, qkv, qkv, PREFIX, use_aiter=use_aiter
++                ),
++                _qwen_gdn_attention_core_fused_norm_packed_is_capturable(
++                    qkv, qkv, qkv, PREFIX
++                ),
++            ]
++
++    assert capturable() == [True, True]
++    assert capturable(capture_active=False) == [False, False]
++    assert capturable(mode=CUDAGraphMode.FULL) == [False, False]
++    assert capturable(num_tokens=num_buffer_tokens + 1) == [False, False]
++    assert capturable(meta=replace(meta, capture_buffers=None)) == [False, False]
++    # The ROCm AITER core has no static form.
++    assert capturable(use_aiter=True) == [False, True]
+diff --git a/tests/kernels/mamba/test_gdn_static_grid.py b/tests/kernels/mamba/test_gdn_static_grid.py
+new file mode 100644
+index 000000000000..83d3b56fd6eb
+--- /dev/null
++++ b/tests/kernels/mamba/test_gdn_static_grid.py
+@@ -0,0 +1,193 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Static (CUDA graph) grids of the GDN prefill kernels.
++
++A static grid covers the largest batch: padded tokens, zero-length padded
++sequences and `[-1, 0]` padded chunks for FLA, `PAD_SLOT_ID` programs for
++causal_conv1d. On the real rows it must give the same bits as the batch-sized
++grid.
++"""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
++from vllm.platforms import current_platform
++from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
++from vllm.third_party.flash_linear_attention.ops.index import (
++    prepare_chunk_indices,
++    prepare_chunk_offsets,
++)
++from vllm.utils.math_utils import cdiv
++from vllm.v1.attention.backends.gdn_attn import CAUSAL_CONV1D_BLOCK_M
++from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
++
++pytestmark = pytest.mark.skipif(
++    not current_platform.is_cuda_alike(), reason="GDN Triton kernels need a GPU"
++)
++
++DEVICE = "cuda"
++CHUNK_SIZE = 64
++# Static capacity beyond the real batch.
++NUM_PAD_SEQS = 5
++NUM_PAD_TOKENS = 100
++
++
++def _seq_lens(num_seqs: int, generator: torch.Generator) -> list[int]:
++    # Chunk-boundary lengths first, then random lengths in [1, 2048].
++    edges = [1, 2048, 63, 64, 65, 129]
++    random = torch.randint(1, 2049, (num_seqs,), generator=generator).tolist()
++    return (edges + random)[:num_seqs]
++
++
++def _cu_seqlens(seq_lens: list[int], num_padded_seqs: int = 0) -> torch.Tensor:
++    lens = torch.tensor(seq_lens + [0] * num_padded_seqs, dtype=torch.int32)
++    return F.pad(lens.cumsum(0, dtype=torch.int32), (1, 0)).to(DEVICE)
++
++
++def _pad_chunk_indices(chunk_indices: torch.Tensor, num_rows: int) -> torch.Tensor:
++    pad = chunk_indices.new_tensor((-1, 0)).expand(num_rows - len(chunk_indices), 2)
++    return torch.cat([chunk_indices, pad])
++
++
++def _conv_metadata(nums_dict, batch_ptr, token_chunk_offset_ptr) -> SimpleNamespace:
++    return SimpleNamespace(
++        nums_dict=nums_dict,
++        batch_ptr=batch_ptr,
++        token_chunk_offset_ptr=token_chunk_offset_ptr,
++    )
++
++
++@pytest.mark.parametrize("with_initial_state", [True, False])
++@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
++@pytest.mark.parametrize("num_seqs", [1, 7, 64])
++@torch.inference_mode()
++def test_chunk_gated_delta_rule_static_grid_is_bitwise_equal(
++    num_seqs: int, state_dtype: torch.dtype, with_initial_state: bool
++):
++    rng_cpu = torch.Generator().manual_seed(num_seqs)
++    rng = torch.Generator(DEVICE).manual_seed(num_seqs)
++    seq_lens = _seq_lens(num_seqs, rng_cpu)
++    num_tokens = sum(seq_lens)
++    num_padded_tokens = num_tokens + NUM_PAD_TOKENS
++    max_num_seqs = num_seqs + NUM_PAD_SEQS
++    num_k_heads, num_v_heads, head_dim = 2, 4, 128
++
++    def randn(*shape, dtype=torch.bfloat16):
++        return torch.randn(*shape, device=DEVICE, dtype=dtype, generator=rng)
++
++    q = F.normalize(randn(1, num_padded_tokens, num_k_heads, head_dim), dim=-1)
++    k = F.normalize(randn(1, num_padded_tokens, num_k_heads, head_dim), dim=-1)
++    v = randn(1, num_padded_tokens, num_v_heads, head_dim)
++    g = F.logsigmoid(randn(1, num_padded_tokens, num_v_heads, dtype=torch.float32))
++    beta = randn(1, num_padded_tokens, num_v_heads, dtype=torch.float32).sigmoid()
++    h0 = randn(max_num_seqs, num_v_heads, head_dim, head_dim, dtype=state_dtype)
++
++    cu_seqlens = _cu_seqlens(seq_lens)
++    o, final_state = chunk_gated_delta_rule(
++        q=q[:, :num_tokens],
++        k=k[:, :num_tokens],
++        v=v[:, :num_tokens],
++        g=g[:, :num_tokens],
++        beta=beta[:, :num_tokens],
++        initial_state=h0[:num_seqs] if with_initial_state else None,
++        output_final_state=True,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=prepare_chunk_indices(cu_seqlens, CHUNK_SIZE),
++        chunk_offsets=prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE),
++    )
++
++    static_cu_seqlens = _cu_seqlens(seq_lens, NUM_PAD_SEQS)
++    max_num_chunks = cdiv(num_padded_tokens, CHUNK_SIZE) + max_num_seqs - 1
++    static_o, static_final_state = chunk_gated_delta_rule(
++        q=q,
++        k=k,
++        v=v,
++        g=g,
++        beta=beta,
++        initial_state=h0 if with_initial_state else None,
++        output_final_state=True,
++        cu_seqlens=static_cu_seqlens,
++        chunk_indices=_pad_chunk_indices(
++            prepare_chunk_indices(cu_seqlens, CHUNK_SIZE), max_num_chunks
++        ),
++        chunk_offsets=prepare_chunk_offsets(static_cu_seqlens, CHUNK_SIZE),
++        use_graph=True,
++    )
++
++    assert torch.equal(static_o[:, :num_tokens], o)
++    assert torch.equal(static_final_state[:num_seqs], final_state)
++    # A zero-length sequence returns its initial state.
++    expected_pad_state = (
++        h0[num_seqs:].float()
++        if with_initial_state
++        else torch.zeros_like(static_final_state[num_seqs:])
++    )
++    assert torch.equal(static_final_state[num_seqs:], expected_pad_state)
++
++
++@pytest.mark.parametrize("num_seqs", [1, 7, 64])
++@torch.inference_mode()
++def test_causal_conv1d_static_grid_is_bitwise_equal(num_seqs: int):
++    rng_cpu = torch.Generator().manual_seed(num_seqs)
++    rng = torch.Generator(DEVICE).manual_seed(num_seqs)
++    seq_lens = _seq_lens(num_seqs, rng_cpu)
++    num_tokens = sum(seq_lens)
++    num_padded_tokens = num_tokens + NUM_PAD_TOKENS
++    dim, width, num_cache_lines = 256, 4, 2 * num_seqs + 1
++    dtype = torch.bfloat16
++
++    # Channel-last x of the padded token buffer, as in the GDN layer.
++    x = torch.randn(num_padded_tokens, dim, device=DEVICE, dtype=dtype, generator=rng)
++    weight = torch.randn(dim, width, device=DEVICE, dtype=dtype, generator=rng)
++    bias = torch.randn(dim, device=DEVICE, dtype=dtype, generator=rng)
++    conv_states = torch.randn(
++        num_cache_lines, width - 1, dim, device=DEVICE, dtype=dtype, generator=rng
++    ).transpose(1, 2)
++    cache_indices = (
++        torch.randperm(num_cache_lines - 1, generator=rng_cpu)[:num_seqs] + 1
++    ).to(DEVICE, torch.int32)
++    has_initial_state = (torch.arange(num_seqs, device=DEVICE) % 2).bool()
++    query_start_loc = _cu_seqlens(seq_lens)
++    query_start_loc_cpu = query_start_loc.cpu()
++
++    def run(metadata, num_programs=None):
++        states = conv_states.clone()
++        out = causal_conv1d_fn(
++            x.T,
++            weight,
++            bias,
++            conv_states=states,
++            query_start_loc=query_start_loc,
++            cache_indices=cache_indices,
++            has_initial_state=has_initial_state,
++            activation="silu",
++            metadata=metadata,
++            num_programs=num_programs,
++        )
++        return out, states
++
++    out, states = run(
++        _conv_metadata(
++            *compute_causal_conv1d_metadata(query_start_loc_cpu, device=x.device)
++        )
++    )
++
++    max_num_programs = (
++        cdiv(num_padded_tokens, CAUSAL_CONV1D_BLOCK_M) + num_seqs + NUM_PAD_SEQS - 1
++    )
++    program_buffers = (
++        torch.empty(max_num_programs, device=DEVICE, dtype=torch.int32),
++        torch.empty(max_num_programs, device=DEVICE, dtype=torch.int32),
++    )
++    static_metadata = compute_causal_conv1d_metadata(
++        query_start_loc_cpu, device=x.device, program_buffers=program_buffers
++    )
++    assert static_metadata[1] is program_buffers[0]
++    static_out, static_states = run(_conv_metadata(*static_metadata), max_num_programs)
++
++    assert torch.equal(static_out[:, :num_tokens], out[:, :num_tokens])
++    assert torch.equal(static_states, states)
+diff --git a/tests/models/kimi_k3/test_kda_metadata.py b/tests/models/kimi_k3/test_kda_metadata.py
+index 18cd3a2e07ea..0f6ad7449de4 100644
+--- a/tests/models/kimi_k3/test_kda_metadata.py
++++ b/tests/models/kimi_k3/test_kda_metadata.py
+@@ -131,6 +131,8 @@ def _make_builder(
+     vllm_config.compilation_config.cudagraph_mode = (
+         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
+     )
++    # These builders test the eager staging; the capture tests opt in.
++    vllm_config.compilation_config.use_breakable_cudagraph = False
+     vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
+     vllm_config.cache_config.use_replayssm = use_recoverssm
+     vllm_config.cache_config.use_kda_recoverssm = use_recoverssm
+@@ -227,7 +229,7 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
+             max_cudagraph_capture_size=None,
+             static_forward_context={},
+         ),
+-        scheduler_config=SimpleNamespace(max_num_seqs=4),
++        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
+         additional_config={},
+         num_speculative_tokens=2,
+         num_hash_lookahead_tokens=0,
+diff --git a/tests/v1/attention/test_gdn_metadata_builder.py b/tests/v1/attention/test_gdn_metadata_builder.py
+index e9cce81ed460..2a443cacb524 100644
+--- a/tests/v1/attention/test_gdn_metadata_builder.py
++++ b/tests/v1/attention/test_gdn_metadata_builder.py
+@@ -162,6 +162,8 @@ def _create_gdn_builder(
+     vllm_config.compilation_config.cudagraph_mode = (
+         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
+     )
++    # These builders test the eager staging; the capture tests opt in.
++    vllm_config.compilation_config.use_breakable_cudagraph = False
+     if num_speculative_tokens > 0:
+         vllm_config.speculative_config = SpeculativeConfig(
+             method="ngram",
+@@ -204,6 +206,7 @@ def _build(
+     batch_spec: BatchSpec,
+     num_decode_draft_tokens: list[int] | None = None,
+     block_table: torch.Tensor | None = None,
++    cudagraph_mode: CUDAGraphMode | None = None,
+ ) -> GDNAttentionMetadata:
+     """Build GDN attention metadata, optionally with spec-decode kwargs."""
+     common = _common_attn_metadata(builder, batch_spec)
+@@ -217,7 +220,12 @@ def _build(
+         kwargs["num_accepted_tokens"] = torch.ones(
+             batch_spec.batch_size, dtype=torch.int32, device=DEVICE
+         )
+-    return builder.build(common_prefix_len=0, common_attn_metadata=common, **kwargs)
++    return builder.build(
++        common_prefix_len=0,
++        common_attn_metadata=common,
++        cudagraph_mode=cudagraph_mode,
++        **kwargs,
++    )
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -287,6 +295,9 @@ def test_update_block_table_matches_build(
+         # FULL graph state indices land in this group's own buffers.
+         if full_cuda_graph and meta.num_prefills == 0 and actual is not None:
+             assert actual.data_ptr() == getattr(dst, field).data_ptr()
++        # So do the state indices of batches with prefills.
++        if meta.num_prefills > 0 and actual is not None:
++            assert actual.data_ptr() == dst.mixed_batch_buffers[field].data_ptr()
+ 
+ 
+ def test_has_initial_state_after_reclassification():
+@@ -591,3 +602,345 @@ def test_plan_flashinfer_checkpoints_selects_the_state_at_each_offset():
+     # Row 1: state after 128 tokens of the first prefill. Row 3: after 192
+     # tokens of the third prefill, whose states start at index 3.
+     assert rows == [0, 1, 0, 5]
++
++
++# Batches with prefills, as (seq_lens, query_lens, num_decode_draft_tokens).
++MIXED_BATCHES = {
++    "spec_and_prefill": ([100, 65, 20], [50, 1, 3], [-1, -1, 2]),
++    "prefill_only": ([100, 300], [100, 130], None),
++    "decode_and_prefill": ([40, 41, 200], [1, 1, 70], None),
++    "zero_length_prefill_rows": ([40, 100, 16, 16], [1, 50, 0, 0], None),
++    "spec_and_zero_length_rows": ([16, 65, 20], [0, 1, 3], [-1, -1, 2]),
++}
++
++
++def _build_mixed(
++    builder: GDNAttentionMetadataBuilder, name: str
++) -> tuple[GDNAttentionMetadata, GDNAttentionMetadata]:
++    """Build a mixed batch with and without staging into persistent buffers."""
++    seq_lens, query_lens, draft_tokens = MIXED_BATCHES[name]
++    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
++    # One state slot per token of a spec-decode row, as in production.
++    builder.vllm_config.cache_config.mamba_cache_mode = "none"
++    block_table = torch.randint(
++        1, 1000, (batch.batch_size, builder.num_spec + 1), dtype=torch.int32
++    )
++    unstaged = builder._stage_mixed_batch
++    builder._stage_mixed_batch = lambda metadata, *args: metadata  # type: ignore
++    try:
++        reference = _build(builder, batch, draft_tokens, block_table)
++    finally:
++        builder._stage_mixed_batch = unstaged  # type: ignore
++    meta = _build(builder, batch, draft_tokens, block_table)
++    assert meta.num_prefills > 0
++    return meta, reference
++
++
++def _assert_staged(builder, meta, reference) -> None:
++    """Each mixed-batch field equals the unstaged one, lives at the front of
++    its persistent buffer and is followed by its documented pad value."""
++    from vllm.third_party.flash_linear_attention.ops.index import (
++        prepare_chunk_indices,
++        prepare_chunk_offsets,
++    )
++    from vllm.v1.attention.backends.gdn_attn import MIXED_BATCH_PAD_VALUES
++    from vllm.v1.attention.backends.utils import (
++        PAD_SLOT_ID,
++        compute_causal_conv1d_metadata,
++    )
++
++    buffers = builder.mixed_batch_buffers
++    for name, pad_value in MIXED_BATCH_PAD_VALUES.items():
++        actual, expected = getattr(meta, name), getattr(reference, name)
++        if expected is None:
++            assert actual is None, name
++            continue
++        assert actual.dtype == expected.dtype, name
++        assert torch.equal(actual, expected), name
++        buffer = buffers[name]
++        assert actual.data_ptr() == buffer.data_ptr(), name
++        pad = buffer[len(actual) :]
++        expected_pad = expected[-1] if pad_value is None else pad_value
++        assert torch.all(pad == expected_pad), name
++
++    qsl = reference.prefill_query_start_loc
++    chunk_indices = prepare_chunk_indices(qsl, 64)
++    chunk_offsets = prepare_chunk_offsets(qsl, 64)
++    for name, expected, pad_row in (
++        ("chunk_indices", chunk_indices, [-1, 0]),
++        ("chunk_offsets", chunk_offsets, int(chunk_offsets[-1])),
++    ):
++        actual, buffer = getattr(meta, name), buffers[name]
++        assert actual.dtype == expected.dtype, name
++        assert torch.equal(actual, expected), name
++        assert actual.data_ptr() == buffer.data_ptr(), name
++        assert torch.all(buffer[len(actual) :] == torch.tensor(pad_row)), name
++
++    nums_dict, batch_ptr, offset_ptr = compute_causal_conv1d_metadata(
++        reference.non_spec_query_start_loc, device=DEVICE
++    )
++    num_programs = nums_dict[8]["tot"]
++    for actual, expected, buffer in (
++        (meta.batch_ptr, batch_ptr, buffers["batch_ptr"]),
++        (meta.token_chunk_offset_ptr, offset_ptr, buffers["token_chunk_offset_ptr"]),
++    ):
++        assert actual is buffer
++        assert torch.equal(actual[:num_programs], expected[:num_programs])
++        assert torch.all(actual[num_programs:] == PAD_SLOT_ID)
++    assert meta.nums_dict[8]["tot"] == num_programs
++
++
++@pytest.mark.parametrize("name", MIXED_BATCHES.keys())
++def test_mixed_batch_metadata_is_staged(name: str):
++    """Batches with prefills keep their metadata values, in persistent
++    buffers with documented pads after the real rows."""
++    builder = _create_gdn_builder(num_speculative_tokens=2)
++    _assert_staged(builder, *_build_mixed(builder, name))
++
++
++def test_mixed_batch_buffers_keep_addresses():
++    """Different mixes reuse the same buffers, and a smaller batch after a
++    larger one leaves no stale rows behind its real rows."""
++    from vllm.v1.attention.backends.gdn_attn import (
++        CAPTURE_PAD_VALUES,
++        MIXED_BATCH_PAD_VALUES,
++    )
++
++    builder = _create_gdn_builder(num_speculative_tokens=2)
++    capture_only_fields = CAPTURE_PAD_VALUES.keys() - MIXED_BATCH_PAD_VALUES.keys()
++    addresses: dict[str, set[int]] = {}
++    for name in [*MIXED_BATCHES, *reversed(MIXED_BATCHES)]:
++        meta, reference = _build_mixed(builder, name)
++        _assert_staged(builder, meta, reference)
++        for field, buffer in builder.mixed_batch_buffers.items():
++            if field not in capture_only_fields and getattr(meta, field) is not None:
++                addresses.setdefault(field, set()).add(buffer.data_ptr())
++    assert set(addresses) == builder.mixed_batch_buffers.keys() - capture_only_fields
++    assert all(len(ptrs) == 1 for ptrs in addresses.values())
++
++
++# Batches without prefills, which replay the same captured forward.
++DECODE_BATCHES = {
++    "spec_only": ([50, 30], [3, 3], [2, 2]),
++    "spec_only_with_padding": ([50, 30, 16], [3, 3, 0], [2, 2, -1]),
++    "decode_only": ([40, 30, 20], [1, 1, 1], None),
++}
++
++
++def _expected_capture_rows(
++    reference: GDNAttentionMetadata, num_buffer_tokens: int
++) -> dict[str, torch.Tensor | None]:
++    """Real rows of each capture buffer, from metadata built without them: the
++    decode rows are the non-spec decodes that the forward peels off (none with
++    spec decodes), and the prefill rows follow them in the non-spec tokens."""
++    from vllm.v1.attention.backends.gdn_attn import CAPTURE_PAD_VALUES
++
++    rows = {name: getattr(reference, name, None) for name in CAPTURE_PAD_VALUES}
++    if reference.spec_sequence_masks is None:
++        rows["non_spec_token_indx"] = torch.arange(num_buffer_tokens)
++    non_spec_qsl = reference.non_spec_query_start_loc
++    if non_spec_qsl is None:
++        return rows
++    num_decodes = reference.num_decodes
++    rows["decode_query_start_loc"] = non_spec_qsl[: num_decodes + 1]
++    if reference.num_prefills > 0:
++        prefill_qsl = reference.prefill_query_start_loc
++        assert prefill_qsl is not None
++        rows["non_spec_prefill_query_start_loc"] = (
++            prefill_qsl + reference.num_decode_tokens
++        )
++    else:
++        # Every non-spec row is a decode with prior state.
++        rows["has_initial_state"] = torch.ones(num_decodes, dtype=torch.bool)
++        rows["non_spec_prefill_query_start_loc"] = non_spec_qsl[num_decodes:]
++    return rows
++
++
++def _assert_rows_then_pad(buffer, rows, pad_value, name) -> None:
++    if rows is None:
++        rows = buffer[:0]
++    if pad_value is None:
++        pad_value = rows[-1] if len(rows) else 0
++    assert torch.equal(buffer[: len(rows)], rows.to(buffer.dtype)), name
++    assert torch.all(buffer[len(rows) :] == pad_value), name
++
++
++@pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
++@pytest.mark.parametrize("update_block_table", [False, True])
++def test_capture_buffers_hold_any_batch(update_block_table: bool, mamba_cache_mode):
++    """With captures_mixed_batches, build() stages every batch, with or without
++    prefills, into the same full-length buffers: the batch's rows, then pads
++    that make every static grid of the captured forward a no-op, and no stale
++    rows of an earlier batch. update_block_table() restages the state indices
++    into its own group's buffers. In "align" mode the state indices are the
++    block-aligned ones."""
++    from vllm.third_party.flash_linear_attention.ops.index import (
++        prepare_chunk_indices,
++        prepare_chunk_offsets,
++    )
++    from vllm.v1.attention.backends.gdn_attn import (
++        CAPTURE_PAD_VALUES,
++        STATE_INDEX_FIELDS,
++    )
++    from vllm.v1.attention.backends.utils import (
++        PAD_SLOT_ID,
++        compute_causal_conv1d_metadata,
++    )
++
++    align = mamba_cache_mode == "align"
++    builder, group_builder, reference_builder = (
++        _create_gdn_builder(num_speculative_tokens=2) for _ in range(3)
++    )
++    for each_builder in (builder, group_builder, reference_builder):
++        each_builder.vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
++    builder.captures_mixed_batches = group_builder.captures_mixed_batches = True
++    batches = {**MIXED_BATCHES, **DECODE_BATCHES}
++    for name in [*batches, *reversed(batches)]:
++        seq_lens, query_lens, draft_tokens = batches[name]
++        batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
++        # "align" mode reads the state at each row's current block.
++        num_block_cols = 24 if align else 3
++        block_table = torch.randint(
++            1, 1000, (batch.batch_size, num_block_cols), dtype=torch.int32
++        )
++        reference = _build(reference_builder, batch, draft_tokens, block_table)
++        meta = _build(builder, batch, draft_tokens, block_table)
++        staging_builder = builder
++        if update_block_table:
++            if align:
++                # MRV2 precomputes these for every Mamba group each step.
++                group_builder.mamba_aligned_state_indices = (
++                    mamba_get_block_table_tensor(
++                        block_table,
++                        torch.tensor(seq_lens),
++                        group_builder.kv_cache_spec,
++                        "align",
++                        group_builder.num_speculative_blocks,
++                    )
++                )
++            # The first group was built with another block table.
++            meta = _build(builder, batch, draft_tokens, block_table + 1000)
++            meta = group_builder.update_block_table(meta, block_table, torch.empty(0))
++            staging_builder = group_builder
++
++        buffers = meta.capture_buffers
++        assert buffers is not None
++        for field, buffer in buffers.items():
++            owner = staging_builder if field in STATE_INDEX_FIELDS else builder
++            assert buffer is not None
++            assert buffer.data_ptr() == owner.mixed_batch_buffers[field].data_ptr()
++            assert buffer.shape == owner.mixed_batch_buffers[field].shape
++        num_buffer_tokens = builder.mixed_batch_buffers["non_spec_token_indx"].shape[0]
++        for field, rows in _expected_capture_rows(reference, num_buffer_tokens).items():
++            _assert_rows_then_pad(buffers[field], rows, CAPTURE_PAD_VALUES[field], name)
++
++        prefill_qsl = reference.prefill_query_start_loc
++        if prefill_qsl is None:
++            # Chunk metadata of no sequence.
++            prefill_qsl = torch.zeros(2, dtype=torch.int32)
++        chunk_indices = prepare_chunk_indices(prefill_qsl, 64)
++        chunk_offsets = prepare_chunk_offsets(prefill_qsl, 64)
++        _assert_rows_then_pad(
++            buffers["chunk_indices"], chunk_indices, torch.tensor([-1, 0]), name
++        )
++        _assert_rows_then_pad(buffers["chunk_offsets"], chunk_offsets, None, name)
++        non_spec_qsl = reference.non_spec_query_start_loc
++        if non_spec_qsl is None:
++            non_spec_qsl = torch.zeros(1, dtype=torch.int32)
++        nums_dict, batch_ptr, _ = compute_causal_conv1d_metadata(
++            non_spec_qsl, device=DEVICE
++        )
++        num_programs = nums_dict[8]["tot"]
++        assert meta.batch_ptr is builder.mixed_batch_buffers["batch_ptr"]
++        assert torch.equal(meta.batch_ptr[:num_programs], batch_ptr[:num_programs])
++        assert torch.all(meta.batch_ptr[num_programs:] == PAD_SLOT_ID)
++        assert meta.nums_dict is not None
++        assert meta.nums_dict[8]["tot"] == num_programs
++
++
++@pytest.mark.parametrize(
++    "cudagraph_mode, staged",
++    [
++        (None, True),
++        (CUDAGraphMode.PIECEWISE, True),
++        (CUDAGraphMode.FULL, False),
++        (CUDAGraphMode.NONE, True),
++    ],
++)
++def test_capture_buffers_skipped_for_full(cudagraph_mode, staged):
++    """A FULL batch leaves the capture buffers untouched, in build() and in
++    update_block_table(), and keeps the batch's own metadata. NONE must still
++    stage: PIECEWISE capture builds its metadata with mode NONE."""
++    from vllm.v1.attention.backends.gdn_attn import (
++        CAPTURE_PAD_VALUES,
++        STATE_INDEX_FIELDS,
++    )
++
++    builder, group_builder, reference_builder = (
++        _create_gdn_builder(num_speculative_tokens=2) for _ in range(3)
++    )
++    for each_builder in (builder, group_builder, reference_builder):
++        each_builder.vllm_config.cache_config.mamba_cache_mode = "none"
++    builder.captures_mixed_batches = group_builder.captures_mixed_batches = True
++    batches = {**MIXED_BATCHES, **DECODE_BATCHES}
++    for name, (seq_lens, query_lens, draft_tokens) in batches.items():
++        batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
++        block_table = torch.randint(1, 1000, (batch.batch_size, 3), dtype=torch.int32)
++        before = {k: builder.mixed_batch_buffers[k].clone() for k in CAPTURE_PAD_VALUES}
++        group_before = {
++            k: group_builder.mixed_batch_buffers[k].clone() for k in STATE_INDEX_FIELDS
++        }
++        meta = _build(builder, batch, draft_tokens, block_table, cudagraph_mode)
++        meta = group_builder.update_block_table(meta, block_table, torch.empty(0))
++        assert (meta.capture_buffers is not None) == staged, name
++        if staged:
++            continue
++        # build() keeps a prefill batch's own chunk and conv1d program
++        # metadata in the other buffers.
++        for field in CAPTURE_PAD_VALUES:
++            buffer = builder.mixed_batch_buffers[field]
++            assert torch.equal(buffer, before[field]), (name, field)
++        for field in STATE_INDEX_FIELDS:
++            buffer = group_builder.mixed_batch_buffers[field]
++            assert torch.equal(buffer, group_before[field]), (name, field)
++        reference = _build(reference_builder, batch, draft_tokens, block_table)
++        for field in ("non_spec_query_start_loc", "spec_query_start_loc"):
++            expected, actual = getattr(reference, field), getattr(meta, field)
++            assert (expected is None) == (actual is None), (name, field)
++            if expected is not None:
++                assert torch.equal(actual, expected), (name, field)
++
++
++@pytest.mark.parametrize(
++    "mamba_cache_mode,checkpoint_alignment,expected",
++    [("none", None, True), ("align", None, True), ("align", 16, False)],
++)
++def test_captures_mixed_batches_unless_checkpoints_are_exported(
++    mamba_cache_mode: str, checkpoint_alignment: int | None, expected: bool
++):
++    """The GDN core is captured with prefix caching ("align" mode) too, unless
++    the layer exports prefill checkpoints, which the captured core cannot."""
++    from unittest.mock import patch
++
++    from vllm.v1.attention.backends import gdn_attn
++
++    vllm_config = create_vllm_config(
++        model_name="Qwen/Qwen3.5-0.8B", block_size=BLOCK_SIZE
++    )
++    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
++    vllm_config.compilation_config.use_breakable_cudagraph = True
++    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
++    mamba_spec = MambaSpec(
++        block_size=BLOCK_SIZE,
++        shapes=((16, 64),),
++        dtypes=(torch.float16,),
++    )
++    register_mamba_layers(vllm_config, ["layer.0"], checkpoint_alignment)
++    with patch.object(gdn_attn.current_platform, "is_cuda", return_value=True):
++        builder = GDNAttentionMetadataBuilder(
++            kv_cache_spec=mamba_spec,
++            layer_names=["layer.0"],
++            vllm_config=vllm_config,
++            device=DEVICE,
++        )
++    assert builder.captures_mixed_batches is expected
+diff --git a/tests/v1/cudagraph/test_breakable_cudagraph.py b/tests/v1/cudagraph/test_breakable_cudagraph.py
+index b2700ca5c3f2..71cd1f6ab888 100644
+--- a/tests/v1/cudagraph/test_breakable_cudagraph.py
++++ b/tests/v1/cudagraph/test_breakable_cudagraph.py
+@@ -287,6 +287,31 @@ def f(x):
+     torch.testing.assert_close(compiled(x), f(x))
+ 
+ 
++def test_capturable_call_runs_inline_inside_capture():
++    """Inside a capture, a call that `capturable` accepts runs inline (it is
++    captured into the current segment); any other call breaks the graph."""
++    from vllm.compilation.breakable_cudagraph import (
++        BreakableCUDAGraphCapture,
++        eager_break_during_capture,
++    )
++
++    calls = []
++
++    @eager_break_during_capture(capturable=lambda x: x > 0)
++    def f(x):
++        calls.append(x)
++        return x * 2
++
++    capture = MagicMock(_capturing=True)
++    capture.add_eager.side_effect = lambda fn: fn()
++    BreakableCUDAGraphCapture._tls.active = capture
++    assert f(3) == 6
++    capture.add_eager.assert_not_called()
++    assert f(-3) == -6
++    capture.add_eager.assert_called_once()
++    assert calls == [3, -3]
++
++
+ # ---------------------------------------------------------------------------
+ # BreakableCUDAGraphCapture: thread-local + nested rejection
+ # ---------------------------------------------------------------------------
+@@ -426,6 +451,27 @@ def eager_step():
+ # ---------------------------------------------------------------------------
+ 
+ 
++def test_run_uncaptured_runs_once_and_is_not_replayed(cuda_capture_stream):
++    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
++
++    x = torch.zeros(4, device=DEVICE_TYPE)
++    cap = BreakableCUDAGraphCapture()
++    with cap:
++        x.add_(1.0)  # recorded
++        cap.run_uncaptured(lambda: x.add_(10.0))  # runs now only
++        x.add_(2.0)  # recorded
++    torch.accelerator.synchronize()
++    assert torch.equal(x, torch.full((4,), 10.0, device=DEVICE_TYPE))
++    assert cap.num_graphs == 2
++    assert cap.num_eager_breaks == 0
++    assert len(cap.segments) == 2
++
++    x.fill_(0.0)
++    cap.replay()
++    torch.accelerator.synchronize()
++    assert torch.equal(x, torch.full((4,), 3.0, device=DEVICE_TYPE))
++
++
+ def test_capture_replay_matches_eager_simple(cuda_capture_stream):
+     """Verify that replay reproduces the same end-state as a single eager
+     forward, with an eager break in the middle.
+diff --git a/vllm/compilation/breakable_cudagraph.py b/vllm/compilation/breakable_cudagraph.py
+index e69672470d5a..55e620b321f8 100644
+--- a/vllm/compilation/breakable_cudagraph.py
++++ b/vllm/compilation/breakable_cudagraph.py
+@@ -29,7 +29,7 @@
+ import threading
+ import weakref
+ from collections.abc import Callable, Hashable
+-from typing import Any, ClassVar, TypeVar
++from typing import Any, ClassVar, TypeVar, overload
+ 
+ import torch
+ 
+@@ -72,7 +72,19 @@ def _weak_ref_capture_arg(arg: Any) -> Any:
+     return weak_ref_tensor(arg)
+ 
+ 
+-def eager_break_during_capture(fn: F) -> F:
++@overload
++def eager_break_during_capture(fn: F) -> F: ...
++
++
++@overload
++def eager_break_during_capture(
++    *, capturable: Callable[..., bool]
++) -> Callable[[F], F]: ...
++
++
++def eager_break_during_capture(
++    fn: F | None = None, *, capturable: Callable[..., bool] | None = None
++) -> Any:
+     """Decorator that turns a custom-op Python kernel into a "break point"
+     for the breakable cudagraph capture.
+ 
+@@ -102,7 +114,15 @@ def eager_break_during_capture(fn: F) -> F:
+         @maybe_transfer_kv_layer
+         def unified_attention_with_output(...):
+             ...
++
++    **Capturable calls.** `capturable`, if given, is called with the op's
++    arguments inside a capture. When it returns True the op runs inline and
++    is captured into the current segment, so it must then obey the CUDA graph
++    contract: the same launches and tensor addresses for every batch that
++    replays the segment. Use as `@eager_break_during_capture(capturable=...)`.
+     """
++    if fn is None:
++        return functools.partial(eager_break_during_capture, capturable=capturable)
+ 
+     @functools.wraps(fn)
+     def wrapper(*args: Any, **kwargs: Any) -> Any:
+@@ -111,6 +131,8 @@ def wrapper(*args: Any, **kwargs: Any) -> Any:
+             return fn(*args, **kwargs)
+         if not capture._capturing:
+             return fn(*args, **kwargs)
++        if capturable is not None and capturable(*args, **kwargs):
++            return fn(*args, **kwargs)
+         if is_forward_context_available():
+             mode = get_forward_context().cudagraph_runtime_mode
+             if mode == CUDAGraphMode.FULL:
+@@ -209,10 +231,20 @@ def add_eager(self, fn: Callable[[], Any]) -> Any:
+         Replay does not return values; callers should propagate any
+         downstream dependencies via static output buffers.
+         """
+-        self._end_segment()
+-        result = fn()
++        result = self.run_uncaptured(fn)
+         self.segments.append(fn)
+         self._num_eager_breaks += 1
++        return result
++
++    def run_uncaptured(self, fn: Callable[[], Any]) -> Any:
++        """End the current capture segment, run `fn` eagerly once without
++        recording it for replay, and start a new segment.
++
++        For warm-ups that cannot run inside a capture, such as the Triton JIT
++        compile and autotune of a kernel the next segment captures.
++        """
++        self._end_segment()
++        result = fn()
+         self._begin_segment()
+         return result
+ 
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index a20f58c75c89..38177bc6f12f 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -16,8 +16,12 @@
+ from vllm import _custom_ops as ops
+ from vllm import envs
+ from vllm._aiter_ops import rocm_aiter_ops
+-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
++from vllm.compilation.breakable_cudagraph import (
++    BreakableCUDAGraphCapture,
++    eager_break_during_capture,
++)
+ from vllm.config import (
++    CUDAGraphMode,
+     VllmConfig,
+     get_current_vllm_config,
+ )
+@@ -96,6 +100,7 @@
+     direct_register_custom_op,
+ )
+ from vllm.v1.attention.backends.gdn_attn import (
++    CAUSAL_CONV1D_BLOCK_M,
+     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
+     GDNAttentionMetadata,
+ )
+@@ -127,6 +132,24 @@
+ _BA_PROJ_OVERLAP_MAX_TOKENS = 256
+ FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
+ 
++# (output norm, input shape, SSM state shape and dtype) of the static GDN cores
++# that already ran once outside a capture, so their Triton kernels are compiled
++# for these arguments (process-wide, as Triton's own cache).
++_STATIC_CORE_WARMED_UP: set[tuple[bool, torch.Size, torch.Size, torch.dtype]] = set()
++
++
++def _captures_static_core(attn_metadata: GDNAttentionMetadata, num_tokens: int) -> bool:
++    """Whether a GDN core runs its static form: inside a breakable PIECEWISE
++    capture (and its uncaptured warm-up), when the builder staged capture
++    buffers that hold `num_tokens` tokens."""
++    capture_buffers = attn_metadata.capture_buffers
++    return (
++        capture_buffers is not None
++        and num_tokens <= capture_buffers["non_spec_token_indx"].shape[0]
++        and BreakableCUDAGraphCapture.is_active()
++        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
++    )
++
+ 
+ def supports_fused_mtp_decode() -> bool:
+     """ROCm runs the Triton port; elsewhere the CUDA op must be built."""
+@@ -1786,6 +1809,13 @@ def _forward_core(
+ 
+         assert isinstance(attn_metadata, GDNAttentionMetadata)
+ 
++        if _captures_static_core(attn_metadata, mixed_qkv.shape[0]):
++            forward = functools.partial(
++                self._forward_core_static, mixed_qkv, b, a, core_attn_out, attn_metadata
++            )
++            self._capture_static_core(forward, mixed_qkv, with_output_norm=False)
++            return
++
+         if (
+             self.enable_packed_recurrent_decode
+             and attn_metadata.spec_sequence_masks is None
+@@ -2182,6 +2212,201 @@ def _forward_flashinfer_prefill(
+         )
+         return core_out, final_state
+ 
++    def _capture_static_core(
++        self,
++        forward: Callable[[], None],
++        mixed_qkv: torch.Tensor,
++        with_output_norm: bool,
++    ) -> None:
++        """Run `forward`, a static core, inside a breakable capture.
++
++        The first capture of each form and shape runs it once outside the
++        capture first: its Triton kernels compile there (and autotune if no
++        config is cached), as neither can run inside a capture.
++        """
++        ssm_state = self.kv_cache[1]
++        warm_up_key = (
++            with_output_norm,
++            mixed_qkv.shape,
++            ssm_state.shape,
++            ssm_state.dtype,
++        )
++        if warm_up_key not in _STATIC_CORE_WARMED_UP:
++            _STATIC_CORE_WARMED_UP.add(warm_up_key)
++            capture = BreakableCUDAGraphCapture.current()
++            assert capture is not None
++            capture.run_uncaptured(forward)
++        forward()
++
++    def _forward_core_static(
++        self,
++        mixed_qkv: torch.Tensor,
++        b: torch.Tensor,
++        a: torch.Tensor,
++        core_attn_out: torch.Tensor,
++        attn_metadata: GDNAttentionMetadata,
++    ) -> None:
++        """Branch-free `_forward_core` for CUDA graph capture.
++
++        The graph captured for `num_tokens` tokens replays for every batch
++        padded to that size, so this reads only `attn_metadata.capture_buffers`
++        at full length and sizes every grid by `num_tokens` and the buffer
++        capacity `num_seqs`. It always runs the spec decodes, the decodes it
++        peels off the non-spec rows, and the prefills; a part that the batch
++        lacks has only zero-length sequences or pad programs, which exit. Each
++        part runs the kernels that `_forward_core` runs for a batch with
++        prefills, and pad rows write only the null state block and a scratch
++        output row.
++        """
++        buffers = attn_metadata.capture_buffers
++        assert buffers is not None
++        num_tokens = mixed_qkv.shape[0]
++        num_seqs = buffers["non_spec_state_indices_tensor"].shape[0]
++        conv_state = (
++            self.kv_cache[0]
++            if is_conv_state_dim_first()
++            else self.kv_cache[0].transpose(-1, -2)
++        )
++        ssm_state = self.kv_cache[1]
++        # (dim, width) view of the (dim, 1, width) weight.
++        conv_weights = self.conv1d.weight.squeeze(1)
++        # Pad rows of the token indices gather token 0.
++        spec_token_indx = buffers["spec_token_indx"][:num_tokens]
++        non_spec_token_indx = buffers["non_spec_token_indx"][:num_tokens]
++
++        # 1. Spec decodes.
++        spec_state_indices = buffers["spec_state_indices_tensor"]
++        spec_query_start_loc = buffers["spec_query_start_loc"]
++        num_accepted_tokens = buffers["num_accepted_tokens"]
++        mixed_qkv_spec = causal_conv1d_update(
++            mixed_qkv.index_select(0, spec_token_indx),
++            conv_state,
++            conv_weights,
++            self.conv1d.bias,
++            self.activation,
++            conv_state_indices=spec_state_indices[:, 0],
++            num_accepted_tokens=num_accepted_tokens,
++            query_start_loc=spec_query_start_loc,
++            max_query_len=spec_state_indices.size(-1),
++            validate_data=False,
++        )
++        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
++        core_attn_out_spec, _ = fused_sigmoid_gating_delta_rule_update(
++            A_log=self.A_log,
++            a=a.index_select(0, spec_token_indx),
++            b=b.index_select(0, spec_token_indx),
++            dt_bias=self.dt_bias,
++            q=query_spec,
++            k=key_spec,
++            v=value_spec,
++            initial_state=ssm_state,
++            inplace_final_state=True,
++            cu_seqlens=spec_query_start_loc,
++            ssm_state_indices=spec_state_indices,
++            num_accepted_tokens=num_accepted_tokens,
++            use_qk_l2norm_in_kernel=True,
++        )
++
++        # 2. Convolution of the non-spec rows.
++        non_spec_state_indices = buffers["non_spec_state_indices_tensor"]
++        non_spec_query_start_loc = buffers["non_spec_query_start_loc"]
++        a_non_spec = a.index_select(0, non_spec_token_indx)
++        b_non_spec = b.index_select(0, non_spec_token_indx)
++        mixed_qkv_non_spec = causal_conv1d_fn(
++            mixed_qkv.index_select(0, non_spec_token_indx).transpose(0, 1),
++            conv_weights,
++            self.conv1d.bias,
++            activation=self.activation,
++            conv_states=conv_state,
++            has_initial_state=buffers["has_initial_state"],
++            cache_indices=non_spec_state_indices,
++            query_start_loc=non_spec_query_start_loc,
++            metadata=attn_metadata,
++            # Each sequence adds at most one partial program.
++            num_programs=cdiv(num_tokens, CAUSAL_CONV1D_BLOCK_M) + num_seqs - 1,
++        ).transpose(0, 1)
++
++        # 3. Decodes peeled off the front of the non-spec rows.
++        decode_query_start_loc = buffers["decode_query_start_loc"]
++        query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
++            mixed_qkv_non_spec
++        )
++        core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
++            A_log=self.A_log,
++            a=a_non_spec,
++            b=b_non_spec,
++            dt_bias=self.dt_bias,
++            q=query_decode,
++            k=key_decode,
++            v=value_decode,
++            initial_state=ssm_state,
++            inplace_final_state=True,
++            cu_seqlens=decode_query_start_loc,
++            ssm_state_indices=non_spec_state_indices,
++            use_qk_l2norm_in_kernel=True,
++        )
++
++        # 4. Prefills, after the decodes in the non-spec rows.
++        query_prefill, key_prefill, value_prefill, g_prefill, beta_prefill = (
++            fused_post_conv_prep(
++                conv_output=mixed_qkv_non_spec,
++                a=a_non_spec,
++                b=b_non_spec,
++                A_log=self.A_log,
++                dt_bias=self.dt_bias,
++                num_k_heads=self.num_k_heads // self.tp_size,
++                head_k_dim=self.head_k_dim,
++                head_v_dim=self.head_v_dim,
++                apply_l2norm=True,
++                output_g_exp=False,
++            )
++        )
++        prefill_state_indices = buffers["prefill_state_indices"]
++        initial_state = ssm_state[prefill_state_indices]
++        initial_state.masked_fill_(
++            ~buffers["prefill_has_initial_state"].view(-1, 1, 1, 1), 0
++        )
++        # Each sequence adds at most one partial chunk.
++        num_chunks = cdiv(num_tokens, FLA_CHUNK_SIZE) + num_seqs - 1
++        core_attn_out_prefill, last_recurrent_state = fla_chunk_gated_delta_rule(
++            q=query_prefill.unsqueeze(0),
++            k=key_prefill.unsqueeze(0),
++            v=value_prefill.unsqueeze(0),
++            g=g_prefill.unsqueeze(0),
++            beta=beta_prefill.unsqueeze(0),
++            initial_state=initial_state,
++            output_final_state=True,
++            cu_seqlens=buffers["non_spec_prefill_query_start_loc"],
++            chunk_indices=buffers["chunk_indices"][:num_chunks],
++            chunk_offsets=buffers["chunk_offsets"],
++            use_qk_l2norm_in_kernel=False,
++            use_graph=True,
++        )
++        ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
++
++        # 5. Merge: each real token takes its part's output; pad rows of the
++        # token indices write a scratch row.
++        rows = torch.arange(num_tokens, device=mixed_qkv.device)
++        core_attn_out_non_spec = torch.where(
++            (rows < decode_query_start_loc[-1]).view(-1, 1, 1),
++            core_attn_out_decode.squeeze(0),
++            core_attn_out_prefill.squeeze(0),
++        )
++        merged = core_attn_out.new_zeros(num_tokens + 1, *core_attn_out.shape[1:])
++        merged.index_copy_(
++            0,
++            torch.where(
++                rows < non_spec_query_start_loc[-1], non_spec_token_indx, num_tokens
++            ),
++            core_attn_out_non_spec,
++        )
++        merged.index_copy_(
++            0,
++            torch.where(rows < spec_query_start_loc[-1], spec_token_indx, num_tokens),
++            core_attn_out_spec.squeeze(0),
++        )
++        core_attn_out.copy_(merged[:num_tokens])
++
+     def _forward_core_decode_aiter(
+         self,
+         qkvz: torch.Tensor,
+@@ -2484,6 +2709,15 @@ def _forward_core_fused_norm(
+             return
+ 
+         assert isinstance(attn_metadata, GDNAttentionMetadata)
++        if _captures_static_core(attn_metadata, mixed_qkv.shape[0]):
++
++            def forward() -> None:
++                self._forward_core_static(mixed_qkv, b, a, core_attn_out, attn_metadata)
++                # The static core writes every row, zeros in pad rows.
++                self._rms_norm_gated_cuda(core_attn_out, output_gate, core_attn_out)
++
++            self._capture_static_core(forward, mixed_qkv, with_output_norm=True)
++            return
+         if (
+             self._can_use_fused_gdn_mtp_decode(attn_metadata)
+             and attn_metadata.num_prefills == 0
+@@ -2511,7 +2745,30 @@ def _forward_core_fused_norm(
+         )
+ 
+ 
+-@eager_break_during_capture
++def _gdn_core_is_capturable(layer_name: LayerNameType, num_tokens: int) -> bool:
++    """Whether a GDN core op is captured in a breakable CUDA graph segment
++    instead of breaking it (see `_captures_static_core`)."""
++    attn_metadata = get_forward_context().attn_metadata
++    if not isinstance(attn_metadata, dict):
++        return False
++    metadata = attn_metadata.get(_resolve_layer_name(layer_name))
++    return isinstance(metadata, GDNAttentionMetadata) and _captures_static_core(
++        metadata, num_tokens
++    )
++
++
++def _qwen_gdn_attention_core_is_capturable(
++    qkv_or_qkvz: torch.Tensor,
++    b_or_ba: torch.Tensor,
++    a_or_z_out: torch.Tensor,
++    core_attn_out: torch.Tensor,
++    layer_name: LayerNameType,
++    use_aiter: bool = False,
++) -> bool:
++    return not use_aiter and _gdn_core_is_capturable(layer_name, qkv_or_qkvz.shape[0])
++
++
++@eager_break_during_capture(capturable=_qwen_gdn_attention_core_is_capturable)
+ def qwen_gdn_attention_core(
+     qkv_or_qkvz: torch.Tensor,
+     b_or_ba: torch.Tensor,
+@@ -2559,7 +2816,18 @@ def qwen_gdn_attention_core(
+ )
+ 
+ 
+-@eager_break_during_capture
++def _qwen_gdn_attention_core_fused_norm_packed_is_capturable(
++    mixed_qkvz: torch.Tensor,
++    ba: torch.Tensor,
++    core_attn_out: torch.Tensor,
++    layer_name: LayerNameType,
++) -> bool:
++    return _gdn_core_is_capturable(layer_name, mixed_qkvz.shape[0])
++
++
++@eager_break_during_capture(
++    capturable=_qwen_gdn_attention_core_fused_norm_packed_is_capturable
++)
+ def qwen_gdn_attention_core_fused_norm_packed(
+     mixed_qkvz: torch.Tensor,
+     ba: torch.Tensor,
+diff --git a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+index d440fd07bc43..6bc58b8fa453 100644
+--- a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
++++ b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+@@ -523,6 +523,7 @@ def causal_conv1d_fn(
+     null_block_id: int = NULL_BLOCK_ID,
+     metadata=None,
+     validate_data=False,
++    num_programs: int | None = None,
+ ):
+     """Support varlen + continuous batching when x is 2D tensor.
+ 
+@@ -563,6 +564,10 @@ def causal_conv1d_fn(
+         for example: cache_indices = [pad_slot_id, 1, 20, pad_slot_id]
+         in this case, the kernel will not process entries at
+         indices 0 and 3
++    num_programs: int
++        static grid size for CUDA graph capture (needs `metadata`); it must
++        cover the batch, and the extra programs read PAD_SLOT_ID from
++        `metadata.batch_ptr` and exit
+     out: same shape as `x`
+     """
+     if isinstance(activation, bool) and activation:
+@@ -608,6 +613,9 @@ def causal_conv1d_fn(
+     stride_istate_token = 0
+     num_cache_lines = 0
+     BLOCK_M = 8
++    if num_programs is not None:
++        assert metadata is not None
++        assert metadata.nums_dict[BLOCK_M]["tot"] <= num_programs <= batch_ptr.numel()
+     if conv_states is not None:
+         # extensions to support vLLM:
+         # 1. conv_states is used to replaced initial_states
+@@ -714,7 +722,7 @@ def num_program(META, nums_dict):
+ 
+     def grid(META):
+         return (
+-            num_program(META, args),
++            num_program(META, args) if num_programs is None else num_programs,
+             triton.cdiv(dim, META["BLOCK_N"]),
+         )
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/kda_metadata.py b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+index 01ac433a63dc..ae72a2ff5954 100644
+--- a/vllm/models/kimi_k3/nvidia/kda_metadata.py
++++ b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+@@ -523,6 +523,10 @@ def build(  # type: ignore[override]
+                 compute_causal_conv1d_metadata(
+                     non_spec_query_start_loc_cpu,
+                     device=query_start_loc.device,
++                    program_buffers=(
++                        self.mixed_batch_buffers["batch_ptr"],
++                        self.mixed_batch_buffers["token_chunk_offset_ptr"],
++                    ),
+                 )
+             )
+         else:
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk.py b/vllm/third_party/flash_linear_attention/ops/chunk.py
+index caf8b0c97654..261683778d15 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk.py
+@@ -33,9 +33,14 @@ def chunk_gated_delta_rule_fwd(
+     chunk_indices: torch.Tensor | None = None,
+     chunk_offsets: torch.Tensor | None = None,
+     core_attn_out: torch.Tensor | None = None,
++    use_graph: bool = False,
+ ):
+     g = chunk_local_cumsum(
+-        g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
++        g,
++        chunk_size=FLA_CHUNK_SIZE,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
++        use_graph=use_graph,
+     )
+     # obtain WY representation. u is actually the new v.
+     A = chunk_scaled_dot_kkt_fwd(
+@@ -45,9 +50,14 @@ def chunk_gated_delta_rule_fwd(
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+         output_dtype=torch.float32,
++        use_graph=use_graph,
+     )
+     A = solve_tril(
+-        A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
++        A=A,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
++        output_dtype=k.dtype,
++        use_graph=use_graph,
+     )
+     w, u = recompute_w_u_fwd(
+         k=k,
+@@ -57,6 +67,7 @@ def chunk_gated_delta_rule_fwd(
+         g_cumsum=g,
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
++        use_graph=use_graph,
+     )
+     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+         k=k,
+@@ -79,6 +90,7 @@ def chunk_gated_delta_rule_fwd(
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+         core_attn_out=core_attn_out,
++        use_graph=use_graph,
+     )
+     if SUPPRESS_LEVEL < 3:
+         return g, o, A, final_state, None, None, None
+@@ -105,6 +117,7 @@ def forward(
+         chunk_offsets: torch.Tensor | None = None,
+         use_qk_l2norm_in_kernel: bool = False,
+         core_attn_out: torch.Tensor | None = None,
++        use_graph: bool = False,
+     ):
+         if use_qk_l2norm_in_kernel:
+             q = l2norm_fwd(q)
+@@ -123,6 +136,7 @@ def forward(
+             chunk_indices=chunk_indices,
+             chunk_offsets=chunk_offsets,
+             core_attn_out=core_attn_out,
++            use_graph=use_graph,
+         )
+         ctx.scale = scale
+         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+@@ -149,6 +163,7 @@ def chunk_gated_delta_rule(
+     chunk_offsets: torch.Tensor | None = None,
+     use_qk_l2norm_in_kernel: bool = False,
+     core_attn_out: torch.Tensor | None = None,
++    use_graph: bool = False,
+ ):
+     r"""
+     Args:
+@@ -174,6 +189,12 @@ def chunk_gated_delta_rule(
+         cu_seqlens (torch.Tensor):
+             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
+             consistent with the FlashAttention API.
++        use_graph (bool):
++            Launch fixed-capacity grids for CUDA graph capture, as in FLA #1212.
++            `cu_seqlens` may end with zero-length sequences (repeated final offset), so
++            `N` is the static sequence capacity, and `chunk_indices` may end with
++            `[-1, 0]` rows that the chunk kernels skip. Output rows that no sequence
++            covers are left undefined. Default: `False`.
+     Returns:
+         o (torch.Tensor):
+             Outputs of shape `[B, T, H, V]`.
+@@ -241,5 +262,6 @@ def chunk_gated_delta_rule(
+         chunk_offsets,
+         use_qk_l2norm_in_kernel,
+         core_attn_out,
++        use_graph,
+     )
+     return o, final_state
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_o.py b/vllm/third_party/flash_linear_attention/ops/chunk_o.py
+index 219c8ed43f71..91559ae801a2 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk_o.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk_o.py
+@@ -59,6 +59,7 @@ def chunk_fwd_kernel_o(
+     BV: tl.constexpr,
+     USE_G: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+ ):
+     i_v, i_t, i_bh = (
+         tl.program_id(0),
+@@ -73,6 +74,8 @@ def chunk_fwd_kernel_o(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -146,6 +149,7 @@ def chunk_fwd_o(
+     chunk_indices: torch.Tensor | None = None,
+     chunk_size: int = FLA_CHUNK_SIZE,
+     core_attn_out: torch.Tensor | None = None,
++    use_graph: bool = False,
+ ) -> torch.Tensor:
+     B, T, Hg, K, V = *q.shape, v.shape[-1]
+     H = v.shape[-2]
+@@ -183,5 +187,6 @@ def grid(meta):
+         K=K,
+         V=V,
+         BT=BT,
++        USE_GRAPH=use_graph,
+     )
+     return o
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_scaled_dot_kkt.py b/vllm/third_party/flash_linear_attention/ops/chunk_scaled_dot_kkt.py
+index f610fc7031be..af721190a985 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk_scaled_dot_kkt.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk_scaled_dot_kkt.py
+@@ -58,6 +58,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
+     BT: tl.constexpr,
+     BK: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+     USE_G: tl.constexpr,
+     CAST_DOT_TO_K_DTYPE: tl.constexpr,
+ ):
+@@ -68,6 +69,8 @@ def chunk_scaled_dot_kkt_fwd_kernel(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -119,6 +122,7 @@ def chunk_scaled_dot_kkt_fwd(
+     chunk_indices: torch.Tensor | None = None,
+     chunk_size: int = FLA_CHUNK_SIZE,
+     output_dtype: torch.dtype = torch.float32,
++    use_graph: bool = False,
+ ) -> torch.Tensor:
+     r"""
+     Compute beta * K * K^T.
+@@ -167,5 +171,6 @@ def chunk_scaled_dot_kkt_fwd(
+         K=K,
+         BT=BT,
+         CAST_DOT_TO_K_DTYPE=_CAST_DOT_TO_K_DTYPE,
++        USE_GRAPH=use_graph,
+     )
+     return A
+diff --git a/vllm/third_party/flash_linear_attention/ops/cumsum.py b/vllm/third_party/flash_linear_attention/ops/cumsum.py
+index 1fcab916caf2..b2b674cd6a04 100644
+--- a/vllm/third_party/flash_linear_attention/ops/cumsum.py
++++ b/vllm/third_party/flash_linear_attention/ops/cumsum.py
+@@ -35,6 +35,7 @@ def chunk_local_cumsum_scalar_kernel(
+     BT: tl.constexpr,
+     REVERSE: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+     HEAD_FIRST: tl.constexpr,
+ ):
+     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1)
+@@ -44,6 +45,8 @@ def chunk_local_cumsum_scalar_kernel(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -92,6 +95,7 @@ def chunk_local_cumsum_vector_kernel(
+     BS: tl.constexpr,
+     REVERSE: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+     HEAD_FIRST: tl.constexpr,
+ ):
+     i_s, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
+@@ -101,6 +105,8 @@ def chunk_local_cumsum_vector_kernel(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -138,6 +144,7 @@ def chunk_local_cumsum_scalar(
+     chunk_indices: torch.Tensor | None = None,
+     head_first: bool = False,
+     output_dtype: torch.dtype | None = torch.float,
++    use_graph: bool = False,
+ ) -> torch.Tensor:
+     if head_first:
+         B, H, T = g.shape
+@@ -163,6 +170,7 @@ def chunk_local_cumsum_scalar(
+         BT=BT,
+         HEAD_FIRST=head_first,
+         REVERSE=reverse,
++        USE_GRAPH=use_graph,
+     )
+     return g
+ 
+@@ -175,6 +183,7 @@ def chunk_local_cumsum_vector(
+     chunk_indices: torch.Tensor | None = None,
+     head_first: bool = False,
+     output_dtype: torch.dtype | None = torch.float,
++    use_graph: bool = False,
+ ) -> torch.Tensor:
+     if head_first:
+         B, H, T, S = g.shape
+@@ -208,6 +217,7 @@ def grid(meta):
+         BT=BT,
+         HEAD_FIRST=head_first,
+         REVERSE=reverse,
++        USE_GRAPH=use_graph,
+     )
+     return g
+ 
+@@ -221,6 +231,7 @@ def chunk_local_cumsum(
+     chunk_indices: torch.Tensor | None = None,
+     head_first: bool = False,
+     output_dtype: torch.dtype | None = torch.float,
++    use_graph: bool = False,
+     **kwargs,
+ ) -> torch.Tensor:
+     if cu_seqlens is not None:
+@@ -236,6 +247,7 @@ def chunk_local_cumsum(
+             chunk_indices,
+             head_first,
+             output_dtype,
++            use_graph,
+         )
+     elif len(g.shape) == 4:
+         return chunk_local_cumsum_vector(
+@@ -246,6 +258,7 @@ def chunk_local_cumsum(
+             chunk_indices,
+             head_first,
+             output_dtype,
++            use_graph,
+         )
+     else:
+         raise ValueError(
+diff --git a/vllm/third_party/flash_linear_attention/ops/solve_tril.py b/vllm/third_party/flash_linear_attention/ops/solve_tril.py
+index b0dbaf775977..e50c4bbd8c61 100644
+--- a/vllm/third_party/flash_linear_attention/ops/solve_tril.py
++++ b/vllm/third_party/flash_linear_attention/ops/solve_tril.py
+@@ -45,6 +45,7 @@ def solve_tril_16x16_kernel(
+     BT: tl.constexpr,
+     USE_TMA: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+     DOT_PRECISION: tl.constexpr,
+ ):
+     i_t, i_bh = tl.program_id(0), tl.program_id(1)
+@@ -54,6 +55,8 @@ def solve_tril_16x16_kernel(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -118,6 +121,7 @@ def merge_16x16_to_32x32_inverse_kernel(
+     BT: tl.constexpr,
+     USE_TMA: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+     DOT_PRECISION: tl.constexpr,
+ ):
+     i_t, i_bh = tl.program_id(0), tl.program_id(1)
+@@ -127,6 +131,8 @@ def merge_16x16_to_32x32_inverse_kernel(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -234,6 +240,7 @@ def merge_16x16_to_64x64_inverse_kernel(
+     BT: tl.constexpr,
+     USE_TMA: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+     DOT_PRECISION: tl.constexpr,
+ ):
+     i_t, i_bh = tl.program_id(0), tl.program_id(1)
+@@ -243,6 +250,8 @@ def merge_16x16_to_64x64_inverse_kernel(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -465,6 +474,7 @@ def solve_tril(
+     cu_seqlens: torch.Tensor | None = None,
+     chunk_indices: torch.Tensor | None = None,
+     output_dtype: torch.dtype = torch.float,
++    use_graph: bool = False,
+ ) -> torch.Tensor:
+     """
+     Compute the inverse of the matrix I + A
+@@ -510,5 +520,6 @@ def solve_tril(
+         BT=BT,
+         USE_TMA=is_tma_supported,
+         DOT_PRECISION=FLA_TRIL_PRECISION,
++        USE_GRAPH=use_graph,
+     )
+     return Ai
+diff --git a/vllm/third_party/flash_linear_attention/ops/wy_fast.py b/vllm/third_party/flash_linear_attention/ops/wy_fast.py
+index 040c37ebfe7f..7487e2e4b916 100644
+--- a/vllm/third_party/flash_linear_attention/ops/wy_fast.py
++++ b/vllm/third_party/flash_linear_attention/ops/wy_fast.py
+@@ -45,6 +45,7 @@ def recompute_w_u_fwd_kernel(
+     BK: tl.constexpr,
+     BV: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
++    USE_GRAPH: tl.constexpr,
+ ):
+     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+     i_b, i_h = i_bh // H, i_bh % H
+@@ -53,6 +54,8 @@ def recompute_w_u_fwd_kernel(
+             tl.load(chunk_indices + i_t * 2).to(tl.int32),
+             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+         )
++        if USE_GRAPH and i_n < 0:
++            return
+         bos, eos = (
+             tl.load(cu_seqlens + i_n).to(tl.int32),
+             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+@@ -105,6 +108,7 @@ def recompute_w_u_fwd(
+     A: torch.Tensor,
+     cu_seqlens: torch.Tensor | None,
+     chunk_indices: torch.Tensor | None = None,
++    use_graph: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     B, T, Hg, K, V = *k.shape, v.shape[-1]
+     H = v.shape[-2]
+@@ -135,5 +139,6 @@ def recompute_w_u_fwd(
+         BT=BT,
+         BK=BK,
+         BV=BV,
++        USE_GRAPH=use_graph,
+     )
+     return w, u
+diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
+index f211aafd4a3e..051eb41808e1 100644
+--- a/vllm/v1/attention/backends/gdn_attn.py
++++ b/vllm/v1/attention/backends/gdn_attn.py
+@@ -2,14 +2,18 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Backend for GatedDeltaNet attention."""
+ 
++import functools
+ import math
++from collections.abc import Iterable
+ from dataclasses import dataclass, replace
+-from typing import Literal
++from typing import Any, Literal
+ 
+ import torch
+ 
+ from vllm._aiter_ops import rocm_aiter_ops
++from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+ from vllm.config import VllmConfig
++from vllm.config.compilation import CUDAGraphMode
+ from vllm.model_executor.layers.mamba.abstract import (
+     get_kv_cache_checkpoint_alignment,
+     get_mamba_num_speculative_blocks,
+@@ -18,7 +22,9 @@
+     MambaPrefillCheckpointBuilder,
+     MambaPrefillCheckpointMetadata,
+ )
+-from vllm.utils.torch_utils import async_tensor_h2d
++from vllm.platforms import current_platform
++from vllm.utils.math_utils import cdiv
++from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+     AttentionCGSupport,
+@@ -38,6 +44,46 @@
+ # 64-token chunk, so checkpoint offsets must be multiples of 64.
+ FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
+ 
++# Tokens per program of causal_conv1d_fn (BLOCK_M).
++CAUSAL_CONV1D_BLOCK_M = 8
++
++# Pad value of each mixed-batch field that build() stages into a persistent
++# buffer; None repeats the last value, so cu_seqlens pads are zero-length
++# sequences. State index pads select the null block.
++MIXED_BATCH_PAD_VALUES: dict[str, int | bool | None] = {
++    "spec_state_indices_tensor": NULL_BLOCK_ID,
++    "non_spec_state_indices_tensor": NULL_BLOCK_ID,
++    "prefill_state_indices": NULL_BLOCK_ID,
++    "spec_query_start_loc": None,
++    "non_spec_query_start_loc": None,
++    "prefill_query_start_loc": None,
++    "num_accepted_tokens": 1,
++    "has_initial_state": False,
++    "prefill_has_initial_state": False,
++    "spec_token_indx": 0,
++    "non_spec_token_indx": 0,
++}
++# Pad value of each field that the captured forward reads from a capture
++# buffer (GDNAttentionMetadata.capture_buffers); None repeats the last value,
++# or is 0 when the batch has no such rows. That forward runs the non-spec rows
++# as one token stream with the decodes it peels off first, so the decode and
++# prefill cu_seqlens index that stream (prefill_query_start_loc is rebased to
++# the prefills instead).
++CAPTURE_PAD_VALUES: dict[str, int | bool | None] = {
++    **{
++        name: pad_value
++        for name, pad_value in MIXED_BATCH_PAD_VALUES.items()
++        if name != "prefill_query_start_loc"
++    },
++    "decode_query_start_loc": None,
++    "non_spec_prefill_query_start_loc": None,
++}
++STATE_INDEX_FIELDS = (
++    "spec_state_indices_tensor",
++    "non_spec_state_indices_tensor",
++    "prefill_state_indices",
++)
++
+ 
+ def plan_flashinfer_checkpoints(
+     offsets: list[int], query_lens: list[int]
+@@ -139,6 +185,12 @@ class GDNAttentionMetadata:
+     batch_ptr: torch.Tensor | None = None
+     token_chunk_offset_ptr: torch.Tensor | None = None
+ 
++    # Persistent buffers with the batch's rows and pads after them, for the
++    # forward captured in a breakable CUDA graph, which reads every buffer at
++    # its full length (fields of CAPTURE_PAD_VALUES, FLA chunk_indices and
++    # chunk_offsets). Set when the builder's captures_mixed_batches is True.
++    capture_buffers: dict[str, torch.Tensor] | None = None
++
+ 
+ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
+     kv_cache_spec: MambaSpec
+@@ -265,6 +317,73 @@ def __init__(
+             dtype=torch.int32,
+             device=device,
+         )
++        self.mixed_batch_buffers = self._allocate_mixed_batch_buffers(device)
++        # A breakable CUDA graph also captures the GDN core when its static
++        # form applies: Triton/FLA kernels, no prefix-cache checkpoints, on
++        # CUDA. The graph of a token count replays for every batch of that
++        # count, with or without prefills, so build() then stages every batch.
++        # Mamba "align" mode qualifies when the layer exports no prefill
++        # checkpoint: the scheduler then ends each prefill chunk at a block
++        # boundary, MRV2 moves the state between blocks before the forward,
++        # and the forward reads only the block-aligned state indices.
++        self.captures_mixed_batches = (
++            self.compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
++            and is_breakable_cudagraph_enabled(self.compilation_config)
++            and current_platform.is_cuda()
++            and self.gdn_prefill_backend == "triton"
++            and self.checkpoint_alignment is None
++            and type(self) is GDNAttentionMetadataBuilder
++        )
++
++    @functools.cached_property
++    def token_positions(self) -> torch.Tensor:
++        """The non-spec token indices of a batch without spec decodes."""
++        buffer = self.mixed_batch_buffers["non_spec_token_indx"]
++        return torch.arange(buffer.shape[0], device=buffer.device)
++
++    def _allocate_mixed_batch_buffers(
++        self, device: torch.device
++    ) -> dict[str, torch.Tensor]:
++        """Allocate the persistent buffers of batches with prefills.
++
++        They hold the largest batch the scheduler can form, so the metadata of
++        any such batch is a prefix view at a fixed address, and a padded view
++        has valid pad rows (see `MIXED_BATCH_PAD_VALUES`).
++        """
++        from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
++
++        max_num_reqs = self.vllm_config.scheduler_config.max_num_seqs
++        max_num_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
++        # Each sequence adds at most one partial chunk or conv program.
++        max_num_chunks = cdiv(max_num_tokens, FLA_CHUNK_SIZE) + max_num_reqs - 1
++        max_num_conv_programs = (
++            cdiv(max_num_tokens, CAUSAL_CONV1D_BLOCK_M) + max_num_reqs - 1
++        )
++        shapes_and_dtypes = {
++            "spec_state_indices_tensor": ((max_num_reqs, self.num_spec + 1), None),
++            "non_spec_state_indices_tensor": ((max_num_reqs,), None),
++            "prefill_state_indices": ((max_num_reqs,), None),
++            "spec_query_start_loc": ((max_num_reqs + 1,), None),
++            "non_spec_query_start_loc": ((max_num_reqs + 1,), None),
++            "prefill_query_start_loc": ((max_num_reqs + 1,), None),
++            "decode_query_start_loc": ((max_num_reqs + 1,), None),
++            "non_spec_prefill_query_start_loc": ((max_num_reqs + 1,), None),
++            "num_accepted_tokens": ((max_num_reqs,), None),
++            "has_initial_state": ((max_num_reqs,), torch.bool),
++            "prefill_has_initial_state": ((max_num_reqs,), torch.bool),
++            # argsort() makes the token indices int64.
++            "spec_token_indx": ((max_num_tokens,), torch.int64),
++            "non_spec_token_indx": ((max_num_tokens,), torch.int64),
++            "chunk_indices": ((max_num_chunks, 2), None),
++            # prepare_chunk_offsets() makes the offsets int64.
++            "chunk_offsets": ((max_num_reqs + 1,), torch.int64),
++            "batch_ptr": ((max_num_conv_programs,), None),
++            "token_chunk_offset_ptr": ((max_num_conv_programs,), None),
++        }
++        return {
++            name: torch.empty(shape, dtype=dtype or torch.int32, device=device)
++            for name, (shape, dtype) in shapes_and_dtypes.items()
++        }
+ 
+     @staticmethod
+     def _check_chunk_metadata_override(
+@@ -322,18 +441,38 @@ def _build_chunk_metadata(
+             prepare_chunk_offsets,
+         )
+ 
++        # Copy them into persistent buffers whose tails are FLA's static-grid
++        # pads: [-1, 0] chunks, which the chunk kernels skip with use_graph,
++        # and offsets of zero-length sequences.
+         assert prefill_query_start_loc_cpu is not None
++        chunk_indices = prepare_chunk_indices(
++            prefill_query_start_loc_cpu, FLA_CHUNK_SIZE
++        )
++        chunk_offsets = prepare_chunk_offsets(
++            prefill_query_start_loc_cpu, FLA_CHUNK_SIZE
++        )
++        buffers = self.mixed_batch_buffers
+         return (
+-            async_tensor_h2d(
+-                prepare_chunk_indices(prefill_query_start_loc_cpu, FLA_CHUNK_SIZE),
+-                device=device,
+-            ),
+-            async_tensor_h2d(
+-                prepare_chunk_offsets(prefill_query_start_loc_cpu, FLA_CHUNK_SIZE),
+-                device=device,
++            self._stage_h2d(buffers["chunk_indices"], chunk_indices, (-1, 0)),
++            self._stage_h2d(
++                buffers["chunk_offsets"], chunk_offsets, int(chunk_offsets[-1])
+             ),
+         )
+ 
++    @staticmethod
++    def _stage_h2d(
++        buffer: torch.Tensor,
++        values: torch.Tensor,
++        pad_value: int | tuple[int, ...],
++    ) -> torch.Tensor:
++        """Copy CPU `values` and pads after them into `buffer` with one H2D
++        copy; return the view of `values`."""
++        padded = torch.empty(buffer.shape, dtype=values.dtype, pin_memory=PIN_MEMORY)
++        padded[: len(values)] = values
++        padded[len(values) :] = values.new_tensor(pad_value)
++        async_tensor_h2d(padded, out=buffer)
++        return buffer[: len(values)]
++
+     def build(  # type: ignore[override]
+         self,
+         common_prefix_len: int,
+@@ -341,7 +480,12 @@ def build(  # type: ignore[override]
+         num_accepted_tokens: torch.Tensor | None = None,
+         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+         fast_build: bool = False,
++        cudagraph_mode: CUDAGraphMode | None = None,
+     ) -> GDNAttentionMetadata:
++        """`cudagraph_mode` is the batch's runtime mode, if the caller knows
++        it. A FULL replay never reads the capture buffers, so a FULL batch
++        skips staging them. PIECEWISE capture builds its metadata with mode
++        NONE, so NONE still stages."""
+         m = common_attn_metadata
+ 
+         query_start_loc = m.query_start_loc
+@@ -591,6 +735,10 @@ def build(  # type: ignore[override]
+                 compute_causal_conv1d_metadata(
+                     non_spec_query_start_loc_cpu,
+                     device=query_start_loc.device,
++                    program_buffers=(
++                        self.mixed_batch_buffers["batch_ptr"],
++                        self.mixed_batch_buffers["token_chunk_offset_ptr"],
++                    ),
+                 )
+             )
+             if spec_sequence_masks is None and num_decodes > 0:
+@@ -726,8 +874,142 @@ def build(  # type: ignore[override]
+             batch_ptr=batch_ptr,
+             token_chunk_offset_ptr=token_chunk_offset_ptr,
+         )
++        if self.captures_mixed_batches:
++            if cudagraph_mode != CUDAGraphMode.FULL:
++                attn_metadata = self._stage_capture_buffers(
++                    attn_metadata, m, non_spec_query_start_loc_cpu
++                )
++        elif num_prefills > 0:
++            attn_metadata = self._stage_mixed_batch(attn_metadata)
+         return attn_metadata
+ 
++    def _stage_mixed_batch(
++        self,
++        metadata: GDNAttentionMetadata,
++        fields: Iterable[str] = MIXED_BATCH_PAD_VALUES,
++    ) -> GDNAttentionMetadata:
++        """Move the `fields` of a batch with prefills into persistent buffers.
++
++        Each field keeps its length, so the eager forward reads the same values
++        and launches the same grids. The buffer rows after it hold the pad from
++        `MIXED_BATCH_PAD_VALUES`, so a padded view of any length also has
++        valid rows, as a CUDA graph with a static grid needs.
++        """
++        staged: dict[str, Any] = {}
++        for name in fields:
++            values = getattr(metadata, name)
++            if values is None:
++                continue
++            pad_value = MIXED_BATCH_PAD_VALUES[name]
++            buffer = self.mixed_batch_buffers[name]
++            num_values = values.shape[0]
++            buffer[:num_values].copy_(values, non_blocking=True)
++            buffer[num_values:].fill_(values[-1] if pad_value is None else pad_value)
++            staged[name] = buffer[:num_values]
++        return replace(metadata, **staged)
++
++    def _stage_capture_buffers(
++        self,
++        metadata: GDNAttentionMetadata,
++        common_attn_metadata: CommonAttentionMetadata,
++        non_spec_query_start_loc_cpu: torch.Tensor | None,
++    ) -> GDNAttentionMetadata:
++        """Stage every buffer that the captured forward reads.
++
++        A batch without prefills replays the same graph, so it also gets the
++        prefill-side metadata: no FLA chunks, causal_conv1d programs and
++        `has_initial_state` for its non-spec decodes, if any.
++        """
++        # The captured forward exports no prefill checkpoint.
++        assert metadata.checkpoint is None
++        buffers = self.mixed_batch_buffers
++        # build() staged the FLA chunk metadata of a batch with prefills.
++        chunk_buffers = {
++            name: buffers[name] for name in ("chunk_indices", "chunk_offsets")
++        }
++        m = replace(metadata, capture_buffers=chunk_buffers)
++        if m.num_prefills == 0:
++            self._stage_h2d(
++                buffers["chunk_indices"],
++                torch.empty((0, 2), dtype=buffers["chunk_indices"].dtype),
++                (-1, 0),
++            )
++            buffers["chunk_offsets"].zero_()
++            if non_spec_query_start_loc_cpu is None:
++                non_spec_query_start_loc_cpu = torch.zeros(1, dtype=torch.int32)
++            nums_dict, batch_ptr, token_chunk_offset_ptr = (
++                compute_causal_conv1d_metadata(
++                    non_spec_query_start_loc_cpu,
++                    device=common_attn_metadata.query_start_loc.device,
++                    program_buffers=(
++                        buffers["batch_ptr"],
++                        buffers["token_chunk_offset_ptr"],
++                    ),
++                )
++            )
++            has_initial_state = None
++            if m.non_spec_query_start_loc is not None:
++                # Without spec decodes, every row is a non-spec row.
++                has_initial_state = (
++                    common_attn_metadata.compute_num_computed_tokens() > 0
++                )
++            m = replace(
++                m,
++                nums_dict=nums_dict,
++                batch_ptr=batch_ptr,
++                token_chunk_offset_ptr=token_chunk_offset_ptr,
++                has_initial_state=has_initial_state,
++            )
++        return self._stage_capture_fields(m, self._capture_values(m))
++
++    def _capture_values(
++        self, metadata: GDNAttentionMetadata
++    ) -> dict[str, torch.Tensor | None]:
++        """The rows of each `CAPTURE_PAD_VALUES` field: the batch's own,
++        except that the decode and prefill rows are split at the decodes that
++        the forward peels off the non-spec rows (none with spec decodes)."""
++        m = metadata
++        # The fields that only the captured forward reads start empty.
++        values = {name: getattr(m, name, None) for name in CAPTURE_PAD_VALUES}
++        if m.spec_sequence_masks is None:
++            values["non_spec_token_indx"] = self.token_positions
++        if m.non_spec_query_start_loc is not None:
++            assert m.non_spec_state_indices_tensor is not None
++            assert m.has_initial_state is not None
++            values["decode_query_start_loc"] = m.non_spec_query_start_loc[
++                : m.num_decodes + 1
++            ]
++            values["non_spec_prefill_query_start_loc"] = m.non_spec_query_start_loc[
++                m.num_decodes :
++            ]
++            values["prefill_state_indices"] = m.non_spec_state_indices_tensor[
++                m.num_decodes :
++            ]
++            values["prefill_has_initial_state"] = m.has_initial_state[m.num_decodes :]
++        return values
++
++    def _stage_capture_fields(
++        self,
++        metadata: GDNAttentionMetadata,
++        values: dict[str, torch.Tensor | None],
++    ) -> GDNAttentionMetadata:
++        """Copy `values` into their capture buffers with pads after them
++        (a missing part is all pads) and record the buffers in
++        `capture_buffers`. The metadata fields keep their own tensors."""
++        buffers = self.mixed_batch_buffers
++        capture_buffers = dict(metadata.capture_buffers or {})
++        for name, rows in values.items():
++            buffer = buffers[name]
++            if rows is None:
++                rows = buffer[:0]
++            pad_value: int | bool | torch.Tensor | None = CAPTURE_PAD_VALUES[name]
++            if pad_value is None:
++                pad_value = rows[-1] if len(rows) > 0 else 0
++            buffer[: len(rows)].copy_(rows, non_blocking=True)
++            buffer[len(rows) :].fill_(pad_value)
++            capture_buffers[name] = buffer
++        return replace(metadata, capture_buffers=capture_buffers)
++
+     def _stage_spec_decode(
+         self,
+         num_prefills: int,
+@@ -805,13 +1087,23 @@ def update_block_table(
+             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
+             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
+ 
+-        return replace(
++        metadata = replace(
+             m,
+             spec_state_indices_tensor=spec_indices,
+             non_spec_state_indices_tensor=non_spec_indices,
+             prefill_state_indices=prefill_indices,
+             checkpoint=checkpoint,
+         )
++        if self.captures_mixed_batches:
++            # build() staged no capture buffers for a FULL batch.
++            if m.capture_buffers is not None:
++                values = self._capture_values(metadata)
++                metadata = self._stage_capture_fields(
++                    metadata, {name: values[name] for name in STATE_INDEX_FIELDS}
++                )
++        elif m.num_prefills > 0:
++            metadata = self._stage_mixed_batch(metadata, STATE_INDEX_FIELDS)
++        return metadata
+ 
+     def build_for_cudagraph_capture(
+         self, common_attn_metadata: CommonAttentionMetadata
+diff --git a/vllm/v1/attention/backends/utils.py b/vllm/v1/attention/backends/utils.py
+index e776b5d5e114..1597880c8b86 100644
+--- a/vllm/v1/attention/backends/utils.py
++++ b/vllm/v1/attention/backends/utils.py
+@@ -1129,9 +1129,15 @@ def __init__(self, metadata, common_attn_metadata):
+ 
+ 
+ def compute_causal_conv1d_metadata(
+-    query_start_loc_p_cpu: torch.Tensor, *, device: torch.device
++    query_start_loc_p_cpu: torch.Tensor,
++    *,
++    device: torch.device,
++    program_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
+ ) -> tuple[dict[int, dict[str, Any]], torch.Tensor, torch.Tensor]:
+     # Needed for causal_conv1d. Use the CPU query_start_loc to avoid DtoH sync.
++    # program_buffers: persistent (batch_ptr, token_chunk_offset_ptr) to fill
++    # in place. Entries past the batch's programs are PAD_SLOT_ID, so a static
++    # grid of up to their length is safe.
+     assert query_start_loc_p_cpu.device.type == "cpu"
+     seqlens = query_start_loc_p_cpu.diff()
+     nums_dict: dict[int, dict[str, Any]] = {}
+@@ -1153,7 +1159,11 @@ def compute_causal_conv1d_metadata(
+         offsetlist = torch.tensor(offsetlist, dtype=torch.int32, pin_memory=PIN_MEMORY)
+         nums_dict[BLOCK_M]["offsetlist"] = offsetlist
+ 
+-        if batch_ptr is None:
++        if program_buffers is not None:
++            batch_ptr, token_chunk_offset_ptr = program_buffers
++            batch_ptr.fill_(PAD_SLOT_ID)
++            token_chunk_offset_ptr.fill_(PAD_SLOT_ID)
++        elif batch_ptr is None:
+             # Update default value after class definition
+             batch_ptr = torch.full(
+                 (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index 715b039b57a1..7ceff9c7cf74 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -45,6 +45,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
+     is_prefilling: torch.Tensor
+     num_accepted_tokens: torch.Tensor | None = None
+     num_decode_draft_tokens_cpu: torch.Tensor | None = None
++    cudagraph_mode: CUDAGraphMode | None = None
+ 
+     def get_extra_common_attn_kwargs(
+         self, kv_cache_group_id: int, num_reqs: int
+@@ -64,7 +65,7 @@ def get_extra_attn_kwargs(
+             ),
+         ):
+             return {}
+-        return {
++        kwargs = {
+             "num_accepted_tokens": None
+             if self.num_accepted_tokens is None
+             else self.num_accepted_tokens[:num_reqs],
+@@ -72,6 +73,9 @@ def get_extra_attn_kwargs(
+             if self.num_decode_draft_tokens_cpu is None
+             else self.num_decode_draft_tokens_cpu[:num_reqs],
+         }
++        if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
++            kwargs["cudagraph_mode"] = self.cudagraph_mode
++        return kwargs
+ 
+ 
+ class MambaHybridModelState(DefaultModelState):
+@@ -320,6 +324,7 @@ def prepare_attn(
+             is_prefilling=is_prefilling,
+             num_accepted_tokens=num_accepted_tokens,
+             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
++            cudagraph_mode=cudagraph_mode,
+         )
+         attn_metadata = build_attn_metadata(
+             attn_groups=attn_groups,

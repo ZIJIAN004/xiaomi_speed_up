@@ -1,0 +1,54 @@
+{
+ "vllm_version": "0.34.0",
+ "upstream": "vllm-project/vllm PR #61952 (stacked on #61779), closed unmerged 2026-11-18",
+ "modules": {
+  "vllm.compilation.breakable_cudagraph": {
+   "path": "vllm/compilation/breakable_cudagraph.py",
+   "orig_sha256": "4453b6ae3e8d88dce075021115f73734d7b9a24a4d6132348213e14ad885221d"
+  },
+  "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn": {
+   "path": "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
+   "orig_sha256": "d53ac30cc179e5e37653be7f658e85504fe1401415be0c18dafbfaa5247ba41a"
+  },
+  "vllm.model_executor.layers.mamba.ops.causal_conv1d": {
+   "path": "vllm/model_executor/layers/mamba/ops/causal_conv1d.py",
+   "orig_sha256": "e0561add6ebfe68827dfe3c1506e9960d1427d86a74f7dd52528c5f48d6db7e8"
+  },
+  "vllm.third_party.flash_linear_attention.ops.chunk": {
+   "path": "vllm/third_party/flash_linear_attention/ops/chunk.py",
+   "orig_sha256": "c105ead259e86aedc248c53e7c4cef07034d0ff12da608d80265d1dd0990803f"
+  },
+  "vllm.third_party.flash_linear_attention.ops.chunk_o": {
+   "path": "vllm/third_party/flash_linear_attention/ops/chunk_o.py",
+   "orig_sha256": "9b8476c16ac6fff9f0a99cac01e540f893bb1cc6cfa48347182386e399ab2133"
+  },
+  "vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt": {
+   "path": "vllm/third_party/flash_linear_attention/ops/chunk_scaled_dot_kkt.py",
+   "orig_sha256": "ae443be743a95b2b2fb8859d2ee8f9921887a50b1b33b5ede4058a8bb5438856"
+  },
+  "vllm.third_party.flash_linear_attention.ops.cumsum": {
+   "path": "vllm/third_party/flash_linear_attention/ops/cumsum.py",
+   "orig_sha256": "00112b60f4e51ae1f8ee6aa4ce4b3f31fabfad6900e5381c2e205bf69702cb4d"
+  },
+  "vllm.third_party.flash_linear_attention.ops.solve_tril": {
+   "path": "vllm/third_party/flash_linear_attention/ops/solve_tril.py",
+   "orig_sha256": "a3cb75fc5b20ef2b1222201cd91f350b5db6a82efa53c9b1a76ae2907ba4e81b"
+  },
+  "vllm.third_party.flash_linear_attention.ops.wy_fast": {
+   "path": "vllm/third_party/flash_linear_attention/ops/wy_fast.py",
+   "orig_sha256": "e2becd3f207282e75f63a3fb3c69e2c865dfa66c35aa5c23997392bdaa97fc61"
+  },
+  "vllm.v1.attention.backends.gdn_attn": {
+   "path": "vllm/v1/attention/backends/gdn_attn.py",
+   "orig_sha256": "09abe3f04db0b8e422daa4ef7d15eb6c1347fca75c9988309bb32f6cbbf87183"
+  },
+  "vllm.v1.attention.backends.utils": {
+   "path": "vllm/v1/attention/backends/utils.py",
+   "orig_sha256": "5f46854f2c72977d0c8832388fde1373df9b49da84cadf2f8c7965eb2bfb7668"
+  },
+  "vllm.v1.worker.gpu.model_states.mamba_hybrid": {
+   "path": "vllm/v1/worker/gpu/model_states/mamba_hybrid.py",
+   "orig_sha256": "b75dc1b01556483171eb7fab50b3293d9b81917652cc19937b6cc7424757fd85"
+  }
+ }
+}
