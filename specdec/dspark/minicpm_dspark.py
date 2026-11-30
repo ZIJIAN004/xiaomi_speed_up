@@ -7,9 +7,11 @@
 * Attaches the verifier-owned tensors (embedding, reduced verifier head, final
   norm) from the loaded target, so the draft's training targets are exactly the
   target's own logits restricted to the draft vocabulary.
-* Extracts the target features that vLLM hands the drafter: aux layer k is the
-  residual stream after k decoder layers, i.e. the output of ``layers[k-1]``
-  (vLLM ``_maybe_add_hidden_state(aux, layer_idx + 1, hidden, residual)``).
+* Extracts the target features that vLLM hands the drafter. A DFlash/DSpark
+  ``target_layer_ids`` entry k is the output of ``layers[k]``, i.e. the residual
+  stream after k+1 decoder layers: vLLM adds 1 to every id
+  (``get_eagle3_aux_layers_from_config``) and records aux n after n layers
+  (``_maybe_add_hidden_state(aux, layer_idx + 1, hidden, residual)``).
   The pre-norm last hidden state comes from the final norm's input.
 * Optionally patches the draft vocabulary in place (``apply_draft_vocab``): same
   size, some official draft ids re-pointed at other target tokens. Only d2t/t2d,
@@ -386,7 +388,8 @@ def _swap_dir(tmp: Path, final: Path) -> None:
 class TargetFeatureExtractor:
     """Frozen-target forward that returns exactly the tensors the DSpark drafter consumes.
 
-    Hooks: ``layers[k-1]`` outputs for each aux layer k, the final norm's input
+    Hooks: ``layers[k]`` outputs for each DFlash target layer id k (the residual
+    after k+1 layers, which is what vLLM serves), the final norm's input
     (pre-norm last hidden state) and the text model's ``position_ids`` (checked to
     be the plain sequential positions vLLM uses for MiniCPM-OCR).
     """
@@ -395,8 +398,8 @@ class TargetFeatureExtractor:
         self.target = target
         self.text_model = find_text_model(target)
         num_layers = len(self.text_model.layers)
-        if not layer_ids or min(layer_ids) < 1 or max(layer_ids) > num_layers:
-            raise ValueError(f"aux layer ids {layer_ids} must lie in [1, {num_layers}]")
+        if not layer_ids or min(layer_ids) < 0 or max(layer_ids) >= num_layers:
+            raise ValueError(f"target layer ids {layer_ids} must lie in [0, {num_layers - 1}]")
         self.layer_ids = list(layer_ids)
         # The base model skips the [T, vocab] logits; the full model is the fallback.
         self.runner = getattr(target, "model", None) if use_base_model else None
@@ -414,7 +417,7 @@ class TargetFeatureExtractor:
             return hook
 
         for k in self.layer_ids:
-            handles.append(self.text_model.layers[k - 1].register_forward_hook(layer_hook(k)))
+            handles.append(self.text_model.layers[k].register_forward_hook(layer_hook(k)))
 
         def norm_pre_hook(_module, args):
             self._captured["last"] = args[0]

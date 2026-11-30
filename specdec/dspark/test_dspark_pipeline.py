@@ -172,8 +172,9 @@ class TargetFeatureTest(unittest.TestCase):
         self.target = FakeTarget().eval()
         self.input_ids = torch.randint(0, V - 1, (1, 24))
 
-    def test_aux_is_residual_after_k_layers(self):
-        extractor = md.TargetFeatureExtractor(self.target, [1, 2])
+    def test_target_layer_id_k_is_residual_after_k_plus_1_layers(self):
+        # vLLM serves DFlash/DSpark id k as aux k+1 = the residual after k+1 layers.
+        extractor = md.TargetFeatureExtractor(self.target, [0, 2])
         feats = extractor({"input_ids": self.input_ids})
         text = self.target.model.language_model
         with torch.no_grad():
@@ -182,7 +183,7 @@ class TargetFeatureTest(unittest.TestCase):
             for layer in text.layers:
                 h = layer(h)
                 after.append(h)
-        self.assertTrue(torch.allclose(feats["hidden_states"], torch.cat(after[:2], dim=-1)))
+        self.assertTrue(torch.allclose(feats["hidden_states"], torch.cat([after[0], after[2]], dim=-1)))
         self.assertTrue(torch.allclose(feats["verifier_last_hidden_states"], after[-1]))  # pre-norm
         self.assertNotIn("logits", feats)  # base model path skips the LM head
 
@@ -195,7 +196,9 @@ class TargetFeatureTest(unittest.TestCase):
 
     def test_layer_ids_are_validated(self):
         with self.assertRaises(ValueError):
-            md.TargetFeatureExtractor(self.target, [0, 2])
+            md.TargetFeatureExtractor(self.target, [1, TARGET_LAYERS])
+        with self.assertRaises(ValueError):
+            md.TargetFeatureExtractor(self.target, [-1, 1])
 
 
 class DraftStepTest(unittest.TestCase):
