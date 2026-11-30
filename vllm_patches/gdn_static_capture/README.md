@@ -28,6 +28,16 @@
   - `[gdn_static_capture] enabled in pid ...`（每个进程一行）
   - `capturing static GDN core: tokens=...`（每个 graph 档位一行）
 
+## 对比实验
+
+```bash
+tmux new -s gdn "bash vllm_patches/gdn_static_capture/run_compare.sh"   # 默认 N=500，三臂各 2 轮
+```
+
+脚本会在 `runs/diag_<时间>_gdn_static_capture/` 下为每一臂写出 `info.json` 和 `trace.jsonl`。gdn 臂的结束行里，`overlay_pids` 应 ≥ 2（driver 和 EngineCore 各一个），`gdn_captures` 应 > 0。
+
+注意：开关必须在**生成引擎配置的那个进程**（driver）里生效。只在子进程里打开 breakable 模式时，父子两边的模式不一致，录制时会报 `operation not permitted when stream is capturing`。`run_offline_concurrency8.sh` 和 `run_compare.sh` 都已经把 `server_bootstrap` 放进了 driver 的 `PYTHONPATH`。
+
 ## 生效条件
 
 以下条件全部满足时，GDN 才会进入 graph；任一不满足，就自动退回原来的 eager 路径，结果依然正确：
