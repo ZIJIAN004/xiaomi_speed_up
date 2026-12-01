@@ -110,7 +110,7 @@ class OfflineBackend:
         if getattr(self.args, "mm_processor_kwargs", None):
             # Same image processing the served checkpoint was trained with (e.g. max_slice_nums=1).
             self.engine_kwargs["mm_processor_kwargs"] = json.loads(self.args.mm_processor_kwargs)
-        self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
+        engine_args = dict(
             model=self.args.model, served_model_name=self.args.served_model_name,
             tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
             max_model_len=self.args.max_model_len,
@@ -120,7 +120,10 @@ class OfflineBackend:
             # Only experimental variable across models: speculative decoding (e.g. DSpark); None = plain decode.
             speculative_config=json.loads(self.args.speculative_config) if self.args.speculative_config else None,
             worker_extension_cls="baseline.harness.worker_extension.BenchmarkWorkerExtension",
-            profiler_config=ProfilerConfig(**config), disable_log_stats=False, **self.engine_kwargs))
+            profiler_config=ProfilerConfig(**config), disable_log_stats=False, **self.engine_kwargs)
+        # Explicit per-run engine settings (e.g. the GDN static capture patch needs prefix caching off).
+        engine_args.update(json.loads(getattr(self.args, "engine_overrides", None) or "{}"))
+        self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(**engine_args))
         from baseline.harness.minicpm_image_bound import require_patched
         require_patched(self.args.model)
         parallel = self.engine.vllm_config.parallel_config

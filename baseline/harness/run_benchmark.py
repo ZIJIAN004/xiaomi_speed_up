@@ -647,6 +647,10 @@ def parse_args(argv=None):
     parser.add_argument("--mm-processor-kwargs",
                         help='offline backend only: JSON vLLM mm_processor_kwargs, also used by the processor audit, '
                              'e.g. {"max_slice_nums":1} for the MiniCPM-OCR LoRA; omitted = checkpoint defaults')
+    parser.add_argument("--engine-overrides",
+                        help='offline backend only: JSON object of extra AsyncEngineArgs, applied last, e.g. '
+                             '{"enable_prefix_caching":false,"max_num_seqs":8} (GDN static capture patch); '
+                             'omitted = harness defaults')
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--skip-processor-audit", action="store_true")
     parser.add_argument("--no-logprobs", action="store_true")
@@ -686,6 +690,14 @@ def parse_args(argv=None):
                 raise ValueError
         except ValueError:
             parser.error("--mm-processor-kwargs must be a JSON object")
+    if args.engine_overrides is not None:
+        if args.backend != "offline":
+            parser.error("--engine-overrides applies to the offline backend; configure an HTTP server at launch")
+        try:
+            if not isinstance(json.loads(args.engine_overrides), dict):
+                raise ValueError
+        except ValueError:
+            parser.error("--engine-overrides must be a JSON object")
     if args.served_model_name is None:
         args.served_model_name = "Xiaomi-OCR-0"
         if (Path(args.model) / "config.json").is_file():
