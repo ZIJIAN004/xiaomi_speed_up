@@ -12,6 +12,10 @@ CONCURRENCY="${CONCURRENCY:-4 8 16 32}"
 SWEEP_RUNS="${SWEEP_RUNS:-WA WB WG}"
 SWEEP_ROOT="${SWEEP_ROOT:-$PROJECT_ROOT/runs/minicpm_whole_card_concurrency_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$SWEEP_ROOT"
+# Hold WSL for the whole sweep: each serial run's keep-alive ends with that run, and WSL powers off in the gap
+# before the next run starts its own (this killed the 2026-12-01 sweep right after concurrency 4).
+source "$PROJECT_ROOT/envs/wsl_keepalive.sh"
+echo "[$(date -Is)] $(start_wsl_keepalive "$$" 2>&1 < /dev/null)"
 overall=0
 for c in $CONCURRENCY; do
   echo "[$(date -Is)] concurrency $c start: runs [$SWEEP_RUNS]"
