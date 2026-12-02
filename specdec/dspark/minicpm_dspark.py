@@ -372,6 +372,21 @@ def save_official(draft: OfficialDraft, out_dir: str | Path, extra_info: dict[st
     return out_dir
 
 
+def write_serving_aux_layers(draft_dir: str | Path) -> list[int]:
+    """Pin vLLM's aux layers to the training ones in ``draft_dir/config.json``.
+
+    Training reads target_layer_ids k as the residual after k layers; vLLM 0.34 adds 1
+    to dflash_config.target_layer_ids unless ``eagle_aux_hidden_state_layer_ids`` is
+    set, which it uses as-is. Training ignores that key.
+    """
+    path = Path(draft_dir) / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    layers = [int(i) for i in (config.get("dflash_config") or {})["target_layer_ids"]]
+    config["eagle_aux_hidden_state_layer_ids"] = layers
+    path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return layers
+
+
 def _swap_dir(tmp: Path, final: Path) -> None:
     old = final.with_name(final.name + ".old")
     if old.exists():
@@ -467,15 +482,33 @@ def check_sequential_positions(position_ids: torch.Tensor | None, seq_len: int) 
 
 
 def draft_inputs(features: dict[str, torch.Tensor], input_ids: torch.Tensor,
-                 loss_mask: torch.Tensor) -> dict[str, torch.Tensor]:
-    """One unpacked document in the packed-sequence layout DSparkDraftModel.forward expects."""
+                 loss_mask: torch.Tensor, tail_pad: int = 0) -> dict[str, torch.Tensor]:
+    """One unpacked document in the packed-sequence layout DSparkDraftModel.forward expects.
+
+    ``tail_pad`` (use the draft block size) appends that many unsupervised positions:
+    speculators' select_anchors never anchors in the last block_size positions, so
+    without it the final block_size supervised positions of every answer (where vLLM
+    starts its last rounds, and all of a short answer) are never trained or evaluated.
+    Pad positions carry zero features, token 0 and loss_mask 0: an anchored block may
+    reach into them, but its slots there are masked (loss and the accept cumprod stop,
+    as decoding stops at <|im_end|>), and no query attends to base tokens after its
+    anchor, so real positions never see them.
+    """
+    hidden = features["hidden_states"]
+    last = features["verifier_last_hidden_states"]
+    loss_mask = loss_mask.to(torch.bool)
+    if tail_pad > 0:
+        hidden = torch.cat([hidden, hidden.new_zeros(hidden.shape[0], tail_pad, hidden.shape[2])], dim=1)
+        last = torch.cat([last, last.new_zeros(last.shape[0], tail_pad, last.shape[2])], dim=1)
+        input_ids = torch.cat([input_ids, input_ids.new_zeros(input_ids.shape[0], tail_pad)], dim=1)
+        loss_mask = torch.cat([loss_mask, loss_mask.new_zeros(loss_mask.shape[0], tail_pad)], dim=1)
     seq_len = input_ids.shape[1]
     device = input_ids.device
     return {
-        "hidden_states": features["hidden_states"],
+        "hidden_states": hidden,
         "input_ids": input_ids,
-        "loss_mask": loss_mask.to(torch.bool),
-        "verifier_last_hidden_states": features["verifier_last_hidden_states"],
+        "loss_mask": loss_mask,
+        "verifier_last_hidden_states": last,
         "document_ids": torch.zeros(1, seq_len, dtype=torch.long, device=device),
         "position_ids": torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0),
     }

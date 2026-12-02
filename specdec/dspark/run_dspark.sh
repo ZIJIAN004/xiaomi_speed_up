@@ -33,7 +33,13 @@ case "$TASK" in
   kie)
     DEFAULT_LORA_DIR=/home/mr_jiang/speed_up/model/MiniCPM-OCR-1.0-LoRA-20261123_230559_273596-step6754
     DEFAULT_DATA_DIR=/home/mr_jiang/Lora/runs/minicpm_official_9to1_20261123_230559_273596 ;;
-  *) echo "TASK must be whole_card or kie, got $TASK" >&2; exit 2 ;;
+  yakkan)
+    # Japanese insurance clauses: ms-swift LoRA on ground-truth region crops; data from
+    # baseline/yakkan/run_prep.sh (region_sft). Official draft vocabulary, tail padding,
+    # 512 anchors (covers 99.9% of table answers).
+    DEFAULT_LORA_DIR=/home/mr_jiang/speed_up/model/MiniCPM-OCR-1.0-Yakkan-Calc-Official-LoRA-step5196
+    DEFAULT_DATA_DIR=/home/mr_jiang/speed_up/jp_ocr/region_sft ;;
+  *) echo "TASK must be whole_card, kie or yakkan, got $TASK" >&2; exit 2 ;;
 esac
 LORA_DIR="${LORA_DIR:-$DEFAULT_LORA_DIR}"
 if [[ -d "$LORA_DIR/adapter" ]]; then DEFAULT_ADAPTER="$LORA_DIR/adapter"; else DEFAULT_ADAPTER="$LORA_DIR"; fi
@@ -45,7 +51,9 @@ TRAIN_JSONL="${TRAIN_JSONL:-$DATA_DIR/train.jsonl}"
 VAL_JSONL="${VAL_JSONL:-$DATA_DIR/validation.jsonl}"
 LAYOUT_JSONL="${LAYOUT_JSONL:-$DATA_DIR/layout.jsonl}"                      # kie only
 TRAIN_SAMPLES="${TRAIN_SAMPLES:-0}"                                         # >0: seeded random subset; 0 = all rows
-DRAFT_VOCAB="${DRAFT_VOCAB-$PROJECT_ROOT/runs/dspark/${TASK}_draft_vocab/draft_vocab.pt}"   # DRAFT_VOCAB= : official vocab
+DEFAULT_DRAFT_VOCAB="$PROJECT_ROOT/runs/dspark/${TASK}_draft_vocab/draft_vocab.pt"
+[[ "$TASK" == "yakkan" ]] && DEFAULT_DRAFT_VOCAB=""
+DRAFT_VOCAB="${DRAFT_VOCAB-$DEFAULT_DRAFT_VOCAB}"   # DRAFT_VOCAB= : official vocab
 SMALL_DRAFT="${SMALL_DRAFT:-$PROJECT_ROOT/runs/dspark/${TASK}_small_vocab_draft}"   # written by `shrink`
 GPU="${GPU:-1}"
 RUN_NAME="${RUN_NAME:-dspark_${MODE}_$(date +%Y%m%d_%H%M%S)}"
@@ -77,6 +85,11 @@ if [[ "$TASK" == "kie" ]]; then
   DATA_ARGS+=(--layout-jsonl "$LAYOUT_JSONL")
   TASK_ARGS+=(--layout-jsonl "$LAYOUT_JSONL")
 fi
+TRAIN_TASK_ARGS=()
+if [[ "$TASK" == "yakkan" ]]; then
+  DATA_ARGS+=(--max-slice-nums "${YAKKAN_SLICE_NUMS:-0}")
+  TRAIN_TASK_ARGS=(--tail-pad --max-anchors 512)
+fi
 cd "$PROJECT_ROOT"
 case "$MODE" in
   merge)
@@ -97,14 +110,14 @@ case "$MODE" in
       "${DATA_ARGS[@]}" --output-dir "$OUT" "$@" 2>&1 | tee "$OUT/check.log" ;;
   eval)
     "$PY" specdec/dspark/train_dspark.py --eval-only --model "$FT_MODEL" --init-draft "$OFFICIAL_DRAFT" \
-      "${DATA_ARGS[@]}" --output-dir "$OUT" "$@" 2>&1 | tee "$OUT/eval.log" ;;
+      "${DATA_ARGS[@]}" "${TRAIN_TASK_ARGS[@]}" --output-dir "$OUT" "$@" 2>&1 | tee "$OUT/eval.log" ;;
   train)
     "$PY" specdec/dspark/train_dspark.py --model "$FT_MODEL" --init-draft "$OFFICIAL_DRAFT" \
-      "${DATA_ARGS[@]}" "${VOCAB_ARGS[@]}" --train-samples "$TRAIN_SAMPLES" --output-dir "$OUT" "$@" \
+      "${DATA_ARGS[@]}" "${VOCAB_ARGS[@]}" "${TRAIN_TASK_ARGS[@]}" --train-samples "$TRAIN_SAMPLES" --output-dir "$OUT" "$@" \
       2>&1 | tee "$OUT/train.log" ;;
   smoke)
     "$PY" specdec/dspark/train_dspark.py --model "${SMOKE_MODEL:-$BASE_MODEL}" --init-draft "$OFFICIAL_DRAFT" \
-      "${DATA_ARGS[@]}" "${VOCAB_ARGS[@]}" --output-dir "$OUT" --max-samples 64 --grad-accum 4 --max-steps 2 \
+      "${DATA_ARGS[@]}" "${VOCAB_ARGS[@]}" "${TRAIN_TASK_ARGS[@]}" --output-dir "$OUT" --max-samples 64 --grad-accum 4 --max-steps 2 \
       --epochs 1 --eval-limit 8 --log-every 1 --profile-stages "$@" 2>&1 | tee "$OUT/smoke.log" ;;
   lengths)
     "$PY" specdec/dspark/measure_lengths.py --model "${SMOKE_MODEL:-$BASE_MODEL}" "${DATA_ARGS[@]}" \

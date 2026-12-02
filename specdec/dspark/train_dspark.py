@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from idspace_minicpm_dataset import add_data_args, collate_single, make_datasets_factory, split_train_val  # noqa: E402
 from minicpm_dspark import (  # noqa: E402
     TargetFeatureExtractor, accumulate_metrics, apply_draft_vocab, attach_verifier, configure_trainable,
-    draft_inputs, load_official_draft, precast_frozen, reduce_metrics, save_official,
+    draft_inputs, load_official_draft, precast_frozen, reduce_metrics, save_official, write_serving_aux_layers,
 )
 from tracker import Tracker, add_tracker_args  # noqa: E402
 
@@ -83,6 +83,10 @@ def parse_args(argv=None):
     p.add_argument("--decay-gamma", type=float, default=4.0, help="dflash_loss_decay gamma")
     p.add_argument("--max-anchors", type=int, default=256,
                    help="anchor blocks per sample; fixed so the compiled draft keeps one shape")
+    p.add_argument("--tail-pad", action=argparse.BooleanOptionalAction, default=False,
+                   help="append block_size unsupervised positions to every sample so the last block_size "
+                        "answer positions can be anchors (speculators never anchors there); needed for short "
+                        "answers, where those positions are most of the answer")
     p.add_argument("--train-lm-head", action="store_true",
                    help="also train the draft lm_head (speculators keeps it frozen)")
     p.add_argument("--lm-head-init", choices=("checkpoint", "verifier"), default=None,
@@ -243,6 +247,7 @@ class Pipeline:
             confidence_head_alpha=args.confidence_head_alpha)
         self.call_kwargs = train_kwargs
         self.max_anchors = args.max_anchors
+        self.tail_pad = self.model.block_size if args.tail_pad else 0
         self.profile = args.profile_stages
         self.route_mode, self.router, self.routed = args.route_mode, None, None
         if args.route_mode != "off":
@@ -297,7 +302,8 @@ class Pipeline:
     def draft_batch(self, raw):
         """Target features + ids + mask of one collated sample, in the layout the draft forward takes."""
         inputs = {k: v.to(self.device) for k, v in raw["inputs"].items()}
-        return draft_inputs(self.extractor(inputs), inputs["input_ids"], raw["loss_mask"].to(self.device))
+        return draft_inputs(self.extractor(inputs), inputs["input_ids"], raw["loss_mask"].to(self.device),
+                            self.tail_pad)
 
     def sample(self, raw):
         inputs = {k: v.to(self.device) for k, v in raw["inputs"].items()}
@@ -305,7 +311,7 @@ class Pipeline:
         t0 = cuda_time(self.profile)
         features = self.extractor(inputs)
         t1 = cuda_time(self.profile)
-        batch = draft_inputs(features, inputs["input_ids"], loss_mask)
+        batch = draft_inputs(features, inputs["input_ids"], loss_mask, self.tail_pad)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if self.routed is None:
                 _, loss, metrics = self.model(**batch, **self.call_kwargs)
@@ -313,7 +319,7 @@ class Pipeline:
                 loss, metrics = self.routed(self.model, self.router, self.tables, self.route_cfg,
                                             **batch, **self.call_kwargs)
         t2 = cuda_time(self.profile)
-        anchors = int(loss_mask[:, :-self.model.block_size].sum())
+        anchors = int(batch["loss_mask"][:, :-self.model.block_size].sum())
         return loss, metrics, {"seq_len": inputs["input_ids"].shape[1], "valid_anchors": anchors,
                                "anchors_truncated": anchors > self.max_anchors,
                                "t_target": t1 - t0, "t_draft_fwd": t2 - t1}
@@ -577,8 +583,8 @@ def main(argv=None):
         if is_improvement(val_metrics, best, select, args.require_loss_decrease):
             best = {select: val_metrics[select], "val/loss": val_metrics["val/loss"], "epoch": epoch}
             # epoch_XX/ keeps every improving epoch; best/ is always the latest of them.
-            save_official(pipe.draft, args.output_dir / f"epoch_{epoch:02d}", save_info(epoch, val_metrics))
-            save_official(pipe.draft, args.output_dir / "best", save_info(epoch, val_metrics))
+            for name in (f"epoch_{epoch:02d}", "best"):
+                write_serving_aux_layers(save_official(pipe.draft, args.output_dir / name, save_info(epoch, val_metrics)))
             save_router_files(args.output_dir / f"epoch_{epoch:02d}", args.output_dir / "best")
             print(f"epoch={epoch} improved: {select}={best[select]:.4f} val/loss={best['val/loss']:.4f}; "
                   f"saved epoch_{epoch:02d}/ and best/", flush=True)
@@ -587,6 +593,7 @@ def main(argv=None):
                   f"{best[select]:.4f}, val/loss {val_metrics['val/loss']:.4f} vs {best['val/loss']:.4f}); "
                   "best/ unchanged", flush=True)
         last = save_official(pipe.draft, args.output_dir / "last", save_info(epoch, val_metrics))
+        write_serving_aux_layers(last)
         save_router_files(last)
         save_trainer_state(last / "trainer_state.pt", {
             "trainable": trainable_state(pipe.model),

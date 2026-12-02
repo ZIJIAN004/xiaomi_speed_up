@@ -114,9 +114,22 @@ bash specdec/dspark/run_dspark.sh train --epochs 10 --tracker swanlab
 # 5. Serve <run>/best with vLLM and measure acceptance and throughput with the benchmark harness.
 ```
 
+## Yakkan-Calc task (`TASK=yakkan`)
+
+Japanese insurance-clause OCR. The target is the ms-swift LoRA `MiniCPM-OCR-1.0-Yakkan-Calc-Official-LoRA-step5196` (merged), trained on ground-truth region crops (`Text Recognition:` / `Table Recognition:`). Data is `region_sft/{train,validation}.jsonl` from `baseline/yakkan/run_prep.sh` (83122 / 9425 rows; images are absolute paths). Each row keeps its own prompt; the crop goes to the processor as is, with the processor's default slices, which is what the serving SDK uses for blocks (`slice_nums` 9; only the strip fallback caps it at 4). The draft starts from the official draft and its vocabulary.
+
+Two settings differ from the ID-card tasks, both set by `run_dspark.sh` for `TASK=yakkan`:
+
+- **`--tail-pad`.** speculators never anchors in the last `block_size` (15) positions of a sequence. Region answers are short (text p50 19 tokens; 34% have at most 14, so zero anchors), so without padding most supervised positions, including where vLLM starts its last rounds, are never trained. `--tail-pad` appends 15 unsupervised positions (zero features, token 0, loss_mask 0), so every answer position and the closing `<|im_end|>` can be an anchor. Block slots that reach the padding are masked, so loss and the acceptance cumprod stop there, as decoding stops at `<|im_end|>`.
+- **`--max-anchors 512`.** With 256, about 10% of table answers (p90 272 tokens, max 681) were subsampled (2.3% of all anchors); with 512, 0.12% (0.06%).
+
+Saved drafts (`epoch_XX/`, `best/`, `last/`) get `eagle_aux_hidden_state_layer_ids` in `config.json` automatically, for every task (see below).
+
+`wait_gpu_then.sh` starts a command once a shared GPU has enough free memory, e.g. `GPU=1 MIN_FREE_MIB=20480 bash specdec/dspark/wait_gpu_then.sh env TASK=yakkan GPU=1 bash specdec/dspark/run_dspark.sh train --epochs 3`.
+
 ## Known limits
 
-- **Serve with `max_slice_nums=1`.** The LoRA was trained and evaluated with one image slice, while the processor default is 9. vLLM must get the same setting (`mm_processor_kwargs`) and the same image preprocessing (crop or whole-card rectification), or both the target and the draft see other inputs.
+- **Serve with `max_slice_nums=1`** (kie / whole_card). The LoRA was trained and evaluated with one image slice, while the processor default is 9. vLLM must get the same setting (`mm_processor_kwargs`) and the same image preprocessing (crop or whole-card rectification), or both the target and the draft see other inputs.
 - **Aux layers: serve with `eagle_aux_hidden_state_layer_ids`.** Training takes `target_layer_ids` k as the residual after k layers (output of `layers[k-1]`; 3/7/11/15/19). vLLM 0.34 adds 1 to every DFlash/DSpark `target_layer_ids` entry (`eagle3_utils.get_eagle3_aux_layers_from_config`) and serves the residual after k+1 layers (4/8/12/16/20; startup log `Using Eagle3 auxiliary layers from config`). So every draft trained here must be served with `"eagle_aux_hidden_state_layer_ids": [3, 7, 11, 15, 19]` added to its `config.json`; vLLM uses that list as-is, and training ignores it. Found 2026-11-30: on the whole_card small-vocabulary draft, evaluating offline with the served layers lowers eal from 15.95 to 15.69, so the shift is real but small. It does not explain the gap to vLLM's 12.73 acceptance length.
 - **One draft for both stages.** If one vLLM server also serves the stage-1 block recognition (short `Text Recognition:` outputs), it uses this draft there too. This training covers only the KIE stage.
 

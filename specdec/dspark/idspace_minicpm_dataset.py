@@ -54,7 +54,7 @@ __all__ = ["IDSPACE_PROMPT", "KIE_PROMPT", "IDSpaceMiniCPMDataset", "add_data_ar
            "make_datasets_factory", "serialize_target", "split_train_val"]
 
 SERVING_MAX_SIDE = 2048
-TASKS = ("kie", "whole_card", "idspace_legacy")
+TASKS = ("kie", "whole_card", "idspace_legacy", "yakkan")
 
 
 def serving_resize(image: Image.Image) -> Image.Image:
@@ -102,46 +102,104 @@ class IDSpaceMiniCPMDataset(IDSpaceGroundTruthDataset):
         image, image_path = self.load_image(row)
         answer = serialize_target(row["target"])
 
-        # Message structure of the LoRA train.py collate: the image part carries no
-        # object (images go to the processor), the assistant content is a text part.
-        text_part = {"type": "text", "text": self.prompt}
-        content = [{"type": "image"}, text_part] if self.image_first else [text_part, {"type": "image"}]
-        messages = [{"role": "user", "content": content},
-                    {"role": "assistant", "content": [{"type": "text", "text": answer}]}]
-        rendered = self.processor.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=False, enable_thinking=False)
-        kwargs = {} if self.max_slice_nums is None else {"max_slice_nums": self.max_slice_nums}
-        encoded = self.processor(text=[rendered], images=[image], return_tensors="pt", **kwargs)
+        sample = encode_teacher_forced(self.processor, image, self.prompt, answer, self.image_first,
+                                       self.max_slice_nums, index)
         image.close()
+        sample["image_path"] = str(image_path)
+        return sample
 
-        if encoded["input_ids"].ndim != 2 or encoded["input_ids"].shape[0] != 1:
-            raise ValueError("processor must return input_ids [1, T]")
-        attention_mask = encoded.get("attention_mask")
-        if attention_mask is not None and not bool(attention_mask.all()):
-            raise ValueError("batch-size-one training expects no padded tokens")
-        input_ids = encoded["input_ids"][0].tolist()
-        answer_ids = self.processor.tokenizer(answer, add_special_tokens=False).input_ids
-        matches = find_subsequence(input_ids, answer_ids)
-        if len(matches) != 1:
-            raise ValueError(f"sample {index}: ground-truth answer span matches={len(matches)}")
-        start, end = matches[0], matches[0] + len(answer_ids)
-        eot = end_of_turn_id(self.processor.tokenizer)
-        if end >= len(input_ids) or input_ids[end] != eot:
-            raise ValueError(f"sample {index}: answer is not followed by {END_OF_TURN}")
-        if start < 1:
-            raise ValueError(f"sample {index}: answer starts at position 0")
 
-        assistant_mask = torch.zeros(len(input_ids), dtype=torch.bool)
-        assistant_mask[start:end + 1] = True          # answer + <|im_end|>
-        loss_mask = torch.zeros(len(input_ids), dtype=torch.bool)
-        loss_mask[start - 1:end] = True               # positions predicting those tokens
-        return {
-            "inputs": {k: v for k, v in encoded.items() if torch.is_tensor(v)},
-            "assistant_mask": assistant_mask.unsqueeze(0),
-            "loss_mask": loss_mask.unsqueeze(0),
-            "sample_index": index,
-            "image_path": str(image_path),
-        }
+def encode_teacher_forced(processor, image: Image.Image, prompt: str, answer: str, image_first: bool,
+                          max_slice_nums: int | None, index: int) -> dict[str, Any]:
+    """Render [image, prompt] -> answer with the native chat template and build the masks."""
+    # Message structure of the LoRA train.py collate: the image part carries no
+    # object (images go to the processor), the assistant content is a text part.
+    text_part = {"type": "text", "text": prompt}
+    content = [{"type": "image"}, text_part] if image_first else [text_part, {"type": "image"}]
+    messages = [{"role": "user", "content": content},
+                {"role": "assistant", "content": [{"type": "text", "text": answer}]}]
+    rendered = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=False, enable_thinking=False)
+    kwargs = {} if max_slice_nums is None else {"max_slice_nums": max_slice_nums}
+    encoded = processor(text=[rendered], images=[image], return_tensors="pt", **kwargs)
+
+    if encoded["input_ids"].ndim != 2 or encoded["input_ids"].shape[0] != 1:
+        raise ValueError("processor must return input_ids [1, T]")
+    attention_mask = encoded.get("attention_mask")
+    if attention_mask is not None and not bool(attention_mask.all()):
+        raise ValueError("batch-size-one training expects no padded tokens")
+    input_ids = encoded["input_ids"][0].tolist()
+    answer_ids = processor.tokenizer(answer, add_special_tokens=False).input_ids
+    eot = end_of_turn_id(processor.tokenizer)
+    # The answer is the span right before the final <|im_end|>; a short answer
+    # (a numeral, a word) may also occur earlier, e.g. in the prompt.
+    matches = [m for m in find_subsequence(input_ids, answer_ids)
+               if m + len(answer_ids) < len(input_ids) and input_ids[m + len(answer_ids)] == eot]
+    if len(matches) != 1:
+        raise ValueError(f"sample {index}: ground-truth answer span matches={len(matches)}")
+    start, end = matches[0], matches[0] + len(answer_ids)
+    if end >= len(input_ids) or input_ids[end] != eot:
+        raise ValueError(f"sample {index}: answer is not followed by {END_OF_TURN}")
+    if start < 1:
+        raise ValueError(f"sample {index}: answer starts at position 0")
+
+    assistant_mask = torch.zeros(len(input_ids), dtype=torch.bool)
+    assistant_mask[start:end + 1] = True          # answer + <|im_end|>
+    loss_mask = torch.zeros(len(input_ids), dtype=torch.bool)
+    loss_mask[start - 1:end] = True               # positions predicting those tokens
+    return {
+        "inputs": {k: v for k, v in encoded.items() if torch.is_tensor(v)},
+        "assistant_mask": assistant_mask.unsqueeze(0),
+        "loss_mask": loss_mask.unsqueeze(0),
+        "sample_index": index,
+    }
+
+
+class YakkanRegionDataset(torch.utils.data.Dataset):
+    """Yakkan-Calc region SFT rows (``prepare_yakkan_official.py`` output), one teacher-forced sample each.
+
+    Row = ``{"images": [crop.png], "messages": [user "<image>Text Recognition:" |
+    "<image>Table Recognition:", assistant answer]}``: the ground-truth region crops
+    the Yakkan LoRA was trained on with ms-swift. The crop goes to the processor
+    as is (no pixel budget, as swift fed it); the prompt is the row's own.
+    """
+
+    def __init__(self, jsonl_path, image_root, processor, max_samples: int = 0,
+                 max_slice_nums: int | None = None):
+        import json
+        self.jsonl_path = Path(jsonl_path)
+        self.image_root = Path(image_root)
+        self.processor = processor
+        self.max_slice_nums = max_slice_nums
+        rows = [json.loads(line) for line in self.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.rows = rows[:max_samples] if max_samples else rows
+        if not self.rows:
+            raise ValueError(f"no rows in {self.jsonl_path}")
+        for row in self.rows[:1]:
+            yakkan_prompt_answer(row)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        row = self.rows[index]
+        prompt, answer = yakkan_prompt_answer(row)
+        path = Path(row["images"][0])
+        path = path if path.is_absolute() else self.image_root / path
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+            image.load()
+        sample = encode_teacher_forced(self.processor, image, prompt, answer, True, self.max_slice_nums, index)
+        image.close()
+        sample["image_path"] = str(path)
+        return sample
+
+
+def yakkan_prompt_answer(row: dict[str, Any]) -> tuple[str, str]:
+    messages = row["messages"]
+    if len(row["images"]) != 1 or len(messages) != 2 or messages[0]["role"] != "user"             or messages[1]["role"] != "assistant" or not messages[0]["content"].startswith("<image>"):
+        raise ValueError(f"unexpected Yakkan row layout: {str(row)[:200]}")
+    return messages[0]["content"][len("<image>"):], messages[1]["content"]
 
 
 def collate_single(batch: list[dict[str, Any]]) -> dict[str, Any]:
@@ -155,12 +213,14 @@ def add_data_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--task", choices=TASKS, default="kie",
                    help="kie: layout-region crop + 16-field prompt, as the first MiniCPM-OCR LoRA was trained "
                         "(needs --layout-jsonl); whole_card: rectified whole-card cache + 16-field prompt, no crop; "
-                        "idspace_legacy: full image + 12-field IDSpace prompt")
+                        "idspace_legacy: full image + 12-field IDSpace prompt; yakkan: Yakkan-Calc region SFT rows "
+                        "(prompt from the row, crop as is; --max-slice-nums 0 = processor default)")
     p.add_argument("--layout-jsonl", type=Path, default=None,
                    help="layout.jsonl of the LoRA data run (crop regions, keyed by row 'index')")
     p.add_argument("--max-pixels", type=int, default=KIE_MAX_PIXELS, help="kie/whole_card: pixel budget")
-    p.add_argument("--max-slice-nums", type=int, default=KIE_MAX_SLICE_NUMS,
-                   help="kie/whole_card: processor max_slice_nums (the LoRA used 1; vLLM must serve with the same)")
+    p.add_argument("--max-slice-nums", type=int, default=None,
+                   help="kie/whole_card: processor max_slice_nums (default: 1 for kie/whole_card, as their LoRA; the processor "
+                        "default for yakkan, as its serving SDK; 0 = processor default). vLLM must serve with the same")
     p.add_argument("--prompt-file", type=Path, default=None,
                    help="user prompt text overriding the task default; must be the prompt the target is served with")
     p.add_argument("--text-first", action="store_true",
@@ -169,7 +229,9 @@ def add_data_args(p: argparse.ArgumentParser) -> None:
 
 def data_argv(args) -> list[str]:
     """The add_data_args options of ``args`` as argv (to forward them to another parser)."""
-    argv = ["--task", args.task, "--max-pixels", str(args.max_pixels), "--max-slice-nums", str(args.max_slice_nums)]
+    argv = ["--task", args.task, "--max-pixels", str(args.max_pixels)]
+    if args.max_slice_nums is not None:
+        argv += ["--max-slice-nums", str(args.max_slice_nums)]
     if args.layout_jsonl:
         argv += ["--layout-jsonl", str(args.layout_jsonl)]
     if args.prompt_file:
@@ -184,13 +246,20 @@ def make_datasets_factory(args, processor):
 
     The layout file (hundreds of MB) is parsed once and shared by every split.
     """
+    if args.task == "yakkan":
+        slices = args.max_slice_nums if args.max_slice_nums and args.max_slice_nums > 0 else None
+
+        def make_yakkan(jsonl_path, max_samples: int = 0):
+            return YakkanRegionDataset(jsonl_path, args.image_root, processor, max_samples, slices)
+        return make_yakkan
+    id_slices = KIE_MAX_SLICE_NUMS if args.max_slice_nums is None else (args.max_slice_nums or None)
     if args.task == "kie":
         if args.layout_jsonl is None:
             raise ValueError("--task kie needs --layout-jsonl (the crop regions the target was trained on)")
         regions = load_regions(args.layout_jsonl)
-        prompt, max_pixels, max_slice_nums = KIE_PROMPT, args.max_pixels, args.max_slice_nums
+        prompt, max_pixels, max_slice_nums = KIE_PROMPT, args.max_pixels, id_slices
     elif args.task == "whole_card":
-        regions, prompt, max_pixels, max_slice_nums = None, KIE_PROMPT, args.max_pixels, args.max_slice_nums
+        regions, prompt, max_pixels, max_slice_nums = None, KIE_PROMPT, args.max_pixels, id_slices
     else:
         regions, prompt, max_pixels, max_slice_nums = None, IDSPACE_PROMPT, None, None
     if args.prompt_file:

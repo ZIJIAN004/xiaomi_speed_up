@@ -346,6 +346,35 @@ class DatasetMaskTest(unittest.TestCase):
             self.assertEqual(processor.calls[-1]["size"], (640, 400))   # under the budget: untouched
 
 
+class YakkanDatasetTest(unittest.TestCase):
+    def test_row_prompt_crop_as_is_and_answer_echoing_prompt(self):
+        from PIL import Image
+        from idspace_minicpm_dataset import make_datasets_factory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            Image.new("RGB", (1500, 900)).save(root / "crop.png")
+            # The answer repeats a prompt token: the span must be the one before the final <|im_end|>.
+            rows = [{"images": [str(root / "crop.png")],
+                     "messages": [{"role": "user", "content": "<image>Text Recognition:"},
+                                  {"role": "assistant", "content": "Recognition:"}]}]
+            (root / "train.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            processor = FakeProcessor()
+            args = SimpleNamespace(task="yakkan", max_slice_nums=None, image_root=root / "unused")
+            sample = make_datasets_factory(args, processor)(root / "train.jsonl")[0]
+            self.assertEqual(processor.calls[-1]["size"], (1500, 900))     # no pixel budget
+            self.assertNotIn("max_slice_nums", processor.calls[-1])          # processor default, as served
+            args.max_slice_nums = 4
+            make_datasets_factory(args, processor)(root / "train.jsonl")[0]
+            self.assertEqual(processor.calls[-1]["max_slice_nums"], 4)
+        ids = sample["inputs"]["input_ids"][0].tolist()
+        words = ("<|im_start|> user <image> Text Recognition: <|im_end|> <|im_start|> assistant "
+                 "Recognition: <|im_end|>").split()
+        self.assertEqual(ids, [processor.tokenizer.vocab[w] for w in words])
+        self.assertEqual(sample["assistant_mask"][0].nonzero().squeeze(-1).tolist(), [8, 9])
+        self.assertEqual(sample["loss_mask"][0].nonzero().squeeze(-1).tolist(), [7, 8])
+
+
 class KieTaskTest(unittest.TestCase):
     def test_region_union_margin_and_clip(self):
         from kie_task import region_from_layout
@@ -555,6 +584,45 @@ class RandomInitTest(unittest.TestCase):
             parse_args(base + ["--random-init", "--lm-head-init", "checkpoint"])
         with self.assertRaises(SystemExit):
             parse_args(base + ["--stop-after-steps", "-1"])
+        self.assertFalse(parse_args(base).tail_pad)
+        self.assertTrue(parse_args(base + ["--tail-pad"]).tail_pad)
+
+
+class TailPadTest(unittest.TestCase):
+    """--tail-pad: every supervised position becomes a possible anchor; pads stay unsupervised."""
+
+    def test_short_answer_gets_all_anchors(self):
+        from speculators.models.dflash.utils import select_anchors
+        block, seq = 15, 40
+        loss_mask = torch.zeros(1, seq, dtype=torch.bool)
+        loss_mask[:, 30:39] = True    # a 9-token answer + <|im_end|> ending one token before the sequence end
+        feats = {"hidden_states": torch.randn(1, seq, 10), "verifier_last_hidden_states": torch.randn(1, seq, 2)}
+        ids = torch.arange(seq).unsqueeze(0)
+
+        plain = md.draft_inputs(feats, ids, loss_mask)
+        _, valid = select_anchors(plain["loss_mask"], 64, block)
+        self.assertEqual(int(valid.sum()), 0)    # without padding: no anchor at all
+
+        padded = md.draft_inputs(feats, ids, loss_mask, tail_pad=block)
+        self.assertEqual(padded["input_ids"].shape, (1, seq + block))
+        self.assertEqual(padded["hidden_states"].shape, (1, seq + block, 10))
+        self.assertEqual(padded["verifier_last_hidden_states"].shape, (1, seq + block, 2))
+        self.assertTrue(torch.equal(padded["hidden_states"][:, :seq], feats["hidden_states"]))
+        self.assertFalse(bool(padded["loss_mask"][:, seq:].any()))
+        self.assertTrue(bool((padded["hidden_states"][:, seq:] == 0).all()))
+        self.assertTrue(torch.equal(padded["position_ids"][0], torch.arange(seq + block)))
+        anchors, valid = select_anchors(padded["loss_mask"], 64, block)
+        self.assertEqual(sorted(anchors[valid].tolist()), list(range(30, 39)))
+        self.assertLess(int(anchors[valid].max()) + block, seq + block + 1)   # every block slot is in range
+
+    def test_serving_aux_layers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"dflash_config": {"target_layer_ids": [3, 7, 11]}, "x": 1}))
+            self.assertEqual(md.write_serving_aux_layers(tmp), [3, 7, 11])
+            config = json.loads(path.read_text())
+            self.assertEqual(config["eagle_aux_hidden_state_layer_ids"], [3, 7, 11])
+            self.assertEqual(config["x"], 1)
 
 
 if __name__ == "__main__":
