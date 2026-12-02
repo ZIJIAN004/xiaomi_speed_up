@@ -131,13 +131,15 @@ def encode_teacher_forced(processor, image: Image.Image, prompt: str, answer: st
     input_ids = encoded["input_ids"][0].tolist()
     answer_ids = processor.tokenizer(answer, add_special_tokens=False).input_ids
     eot = end_of_turn_id(processor.tokenizer)
-    # The answer is the span right before the final <|im_end|>; a short answer
-    # (a numeral, a word) may also occur earlier, e.g. in the prompt.
+    # The answer is the LAST span followed by <|im_end|> (the assistant turn ends the
+    # sequence); a short answer may also occur earlier, e.g. as the end of the prompt.
     matches = [m for m in find_subsequence(input_ids, answer_ids)
                if m + len(answer_ids) < len(input_ids) and input_ids[m + len(answer_ids)] == eot]
-    if len(matches) != 1:
-        raise ValueError(f"sample {index}: ground-truth answer span matches={len(matches)}")
-    start, end = matches[0], matches[0] + len(answer_ids)
+    if not matches:
+        raise ValueError(f"sample {index}: ground-truth answer span not found before {END_OF_TURN}")
+    start, end = matches[-1], matches[-1] + len(answer_ids)
+    if eot in input_ids[end + 1:]:
+        raise ValueError(f"sample {index}: answer span is not the final turn")
     if end >= len(input_ids) or input_ids[end] != eot:
         raise ValueError(f"sample {index}: answer is not followed by {END_OF_TURN}")
     if start < 1:
